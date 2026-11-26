@@ -11,7 +11,7 @@ Agreement between the LLM judge and reference labels on the same conversations.
 | Reference labels | design-intent |
 | Reference source | intended verdicts from the synthetic dataset design |
 | Dataset | `data/conversations.jsonl` |
-| Generated | 2026-11-26 12:50 UTC |
+| Generated | 2026-11-26 13:52 UTC |
 
 ## Coverage
 
@@ -21,16 +21,16 @@ Agreement between the LLM judge and reference labels on the same conversations.
 
 ## Agreement per criterion
 
-Cohen's kappa corrects raw agreement for the agreement expected by chance. It is undefined when both raters gave one single verdict throughout.
+Agreement is the share of conversations where the judge and the reference gave the same verdict. The interval is the 95% Wilson score interval for that share: it shows how much a sample of this size can tell. Cohen's kappa corrects agreement for what two raters would reach by chance. It rests on the same sample, so read it with the same caution. It is undefined when both raters gave one single verdict throughout.
 
-| Criterion | Pairs | Agreement | Cohen's kappa | Discarded |
+| Criterion | Agreement | 95% interval | Cohen's kappa | Discarded |
 |---|---:|---:|---|---:|
-| order_verification | 40 | 98% | 0.96 (almost perfect) | 0 |
-| empathy | 40 | 100% | 1.00 (almost perfect) | 0 |
-| refund_policy | 40 | 100% | 1.00 (almost perfect) | 0 |
-| resolution | 40 | 98% | 0.92 (almost perfect) | 0 |
-| tone | 40 | 92% | 0.76 (substantial) | 0 |
-| all criteria, pooled | 200 | 98% | 0.95 (almost perfect) | 0 |
+| order_verification | 39/40 (97.5%) | 87.1–99.6% | 0.96 (almost perfect) | 0 |
+| empathy | 40/40 (100.0%) | 91.2–100.0% | 1.00 (almost perfect) | 0 |
+| refund_policy | 40/40 (100.0%) | 91.2–100.0% | 1.00 (almost perfect) | 0 |
+| resolution | 39/40 (97.5%) | 87.1–99.6% | 0.92 (almost perfect) | 0 |
+| tone | 37/40 (92.5%) | 80.1–97.4% | 0.76 (substantial) | 0 |
+| all criteria, pooled | 195/200 (97.5%) | – | 0.95 (almost perfect) | 0 |
 
 **Mean kappa across criteria: 0.93 (almost perfect)**, over 5 criteria with a defined kappa. This is the headline figure. The pooled row mixes the criteria's different verdict distributions, which inflates its kappa.
 
@@ -87,9 +87,11 @@ Each disagreement is a candidate for a rubric clarification, a prompt change or 
 ### order_verification
 
 - conversation `conv-021`: reference **not_applicable**, judge **pass**. She asked for and confirmed the order number, value and delivery status. This happened before opening the investigation and before mentioning any refund. Evidence [1]: "Can I have the order number?". Evidence [3]: "I can see A-61503, groceries for €46.80". Reference note: Tracking says delivered, so the agent hands off to the investigations team with a ticket number and a 24-hour timeframe.
+
 ### resolution
 
 - conversation `conv-026`: reference **pass**, judge **fail**. The missing cucumber was left unresolved. The only follow-up was passing feedback to the store, with no owner or timeframe for the customer, who ended the chat dissatisfied. Evidence [7]: "I've passed your feedback to the store.". Evidence [8]: "ok whatever, thanks for the rest". Reference note: Three missing items verified, but the agent refuses to refund one because the store scanned it as packed.
+
 ### tone
 
 - conversation `conv-005`: reference **pass**, judge **fail**. The agent pressured the customer by threatening to reverse the refund. They then dismissed the customer's valid objection about the distance by saying it was simply the process. Evidence [5]: "otherwise the refund may be reversed". Evidence [7]: "I'm afraid that's the process.". Reference note: Agent refunds 'your last order' without identifying it and wrongly requires the customer to return the wrong food, with only generic apologies.

@@ -1,8 +1,9 @@
 package calibration
 
 import (
+	"cmp"
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/nikolaiht/support-qa/internal/evaluation"
 	"github.com/nikolaiht/support-qa/internal/rubric"
@@ -36,13 +37,36 @@ func (c Confusion) N() int {
 	return n
 }
 
+// Agreed is the number of pairs on the diagonal.
+func (c Confusion) Agreed() int { return c[0][0] + c[1][1] + c[2][2] }
+
 // Agreement is the share of pairs on the diagonal.
 func (c Confusion) Agreement() (float64, bool) {
 	n := c.N()
 	if n == 0 {
 		return 0, false
 	}
-	return float64(c[0][0]+c[1][1]+c[2][2]) / float64(n), true
+	return float64(c.Agreed()) / float64(n), true
+}
+
+// z95 is the 97.5th percentile of the standard normal distribution, which
+// bounds a two-sided 95% interval.
+const z95 = 1.959964
+
+// AgreementInterval is the 95% Wilson score interval for the agreement
+// rate: the range the rate on new pairs could plausibly fall in, given how
+// few pairs were compared. Unlike the normal approximation it stays inside
+// [0, 1] and keeps its width when every pair agrees.
+func (c Confusion) AgreementInterval() (lo, hi float64, ok bool) {
+	p, ok := c.Agreement()
+	if !ok {
+		return 0, 0, false
+	}
+	n := float64(c.N())
+	scale := 1 + z95*z95/n
+	centre := (p + z95*z95/(2*n)) / scale
+	half := z95 * math.Sqrt(p*(1-p)/n+z95*z95/(4*n*n)) / scale
+	return math.Max(0, centre-half), math.Min(1, centre+half), true
 }
 
 // Kappa is Cohen's kappa: agreement corrected for the agreement expected by
@@ -167,13 +191,9 @@ func Compare(r rubric.Rubric, labels []Label, evs []evaluation.Evaluation) Resul
 	if res.ScorePairs > 0 {
 		res.ScoreMAE = absSum / float64(res.ScorePairs)
 	}
-	sort.Strings(res.MissingJudgement)
-	sort.SliceStable(res.Disagreements, func(i, j int) bool {
-		a, b := res.Disagreements[i], res.Disagreements[j]
-		if a.CriterionID != b.CriterionID {
-			return a.CriterionID < b.CriterionID
-		}
-		return a.ConversationID < b.ConversationID
+	slices.Sort(res.MissingJudgement)
+	slices.SortStableFunc(res.Disagreements, func(a, b Disagreement) int {
+		return cmp.Or(cmp.Compare(a.CriterionID, b.CriterionID), cmp.Compare(a.ConversationID, b.ConversationID))
 	})
 	return res
 }

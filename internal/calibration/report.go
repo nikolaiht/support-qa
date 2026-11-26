@@ -38,11 +38,23 @@ func Strength(k float64) string {
 	}
 }
 
-func pct(v float64, ok bool) string {
+// agreement renders the agreement as a count and a rate, "39/40 (97.5%)".
+// The count keeps a small sample visible, and one decimal avoids rounding
+// 37 of 40 down and 39 of 40 up.
+func agreement(c Confusion) string {
+	a, ok := c.Agreement()
 	if !ok {
 		return "–"
 	}
-	return fmt.Sprintf("%.0f%%", v*100)
+	return fmt.Sprintf("%d/%d (%.1f%%)", c.Agreed(), c.N(), a*100)
+}
+
+func interval(c Confusion) string {
+	lo, hi, ok := c.AgreementInterval()
+	if !ok {
+		return "–"
+	}
+	return fmt.Sprintf("%.1f–%.1f%%", lo*100, hi*100)
 }
 
 func kappa(c Confusion) string {
@@ -89,15 +101,17 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 	w("- Criterion verdicts discarded because the judge's evidence failed verification: %d\n\n", discarded)
 
 	w("## Agreement per criterion\n\n")
-	w("Cohen's kappa corrects raw agreement for the agreement expected by chance. ")
+	w("Agreement is the share of conversations where the judge and the reference gave the same verdict. ")
+	w("The interval is the 95%% Wilson score interval for that share: it shows how much a sample of this size can tell. ")
+	w("Cohen's kappa corrects agreement for what two raters would reach by chance. It rests on the same sample, so read it with the same caution. ")
 	w("It is undefined when both raters gave one single verdict throughout.\n\n")
-	w("| Criterion | Pairs | Agreement | Cohen's kappa | Discarded |\n|---|---:|---:|---|---:|\n")
+	w("| Criterion | Agreement | 95%% interval | Cohen's kappa | Discarded |\n|---|---:|---:|---|---:|\n")
 	for _, ca := range res.Criteria {
-		a, ok := ca.Confusion.Agreement()
-		w("| %s | %d | %s | %s | %d |\n", ca.CriterionID, ca.Confusion.N(), pct(a, ok), kappa(ca.Confusion), ca.Discarded)
+		w("| %s | %s | %s | %s | %d |\n", ca.CriterionID, agreement(ca.Confusion), interval(ca.Confusion), kappa(ca.Confusion), ca.Discarded)
 	}
-	a, ok := res.Overall.Agreement()
-	w("| all criteria, pooled | %d | %s | %s | %d |\n\n", res.Overall.N(), pct(a, ok), kappa(res.Overall), discarded)
+	// No interval for the pooled row: the five verdicts on one conversation
+	// are not independent, so an interval over all of them would be too narrow.
+	w("| all criteria, pooled | %s | – | %s | %d |\n\n", agreement(res.Overall), kappa(res.Overall), discarded)
 	if mk, n := res.MacroKappa(); n > 0 {
 		w("**Mean kappa across criteria: %.2f (%s)**, over %d criteria with a defined kappa. ", mk, Strength(mk), n)
 		w("This is the headline figure. The pooled row mixes the criteria's different verdict distributions, which inflates its kappa.\n\n")
@@ -133,6 +147,9 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 	current := ""
 	for _, d := range res.Disagreements {
 		if d.CriterionID != current {
+			if current != "" {
+				w("\n")
+			}
 			current = d.CriterionID
 			w("### %s\n\n", current)
 		}

@@ -38,6 +38,34 @@ func TestKappa(t *testing.T) {
 	}
 }
 
+func TestAgreementInterval(t *testing.T) {
+	diag := func(agree, disagree int) Confusion { return Confusion{{agree, disagree, 0}, {0, 0, 0}, {0, 0, 0}} }
+	tests := []struct {
+		name           string
+		c              Confusion
+		wantLo, wantHi float64
+		wantOK         bool
+	}{
+		// Newcombe (1998), the standard worked example: 81 of 263.
+		{name: "published example", c: diag(81, 182), wantLo: 0.2553, wantHi: 0.3662, wantOK: true},
+		// Every pair agrees: the interval still has width, unlike the normal
+		// approximation, which collapses to a point.
+		{name: "all agree", c: diag(40, 0), wantLo: 0.9124, wantHi: 1, wantOK: true},
+		{name: "one disagreement in 40", c: diag(39, 1), wantLo: 0.8712, wantHi: 0.9956, wantOK: true},
+		{name: "three disagreements in 40", c: diag(37, 3), wantLo: 0.8014, wantHi: 0.9742, wantOK: true},
+		{name: "none agree", c: diag(0, 40), wantLo: 0, wantHi: 0.0876, wantOK: true},
+		{name: "no pairs", c: Confusion{}, wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lo, hi, ok := tt.c.AgreementInterval()
+			if ok != tt.wantOK || math.Abs(lo-tt.wantLo) > 5e-5 || math.Abs(hi-tt.wantHi) > 5e-5 {
+				t.Fatalf("AgreementInterval() = %.4f, %.4f, %v; want %.4f, %.4f, %v", lo, hi, ok, tt.wantLo, tt.wantHi, tt.wantOK)
+			}
+		})
+	}
+}
+
 func label(id string, v map[string]rubric.Verdict) Label {
 	return Label{ConversationID: id, RubricVersion: "v1", Labeler: "nikolai", Verdicts: v}
 }
@@ -105,7 +133,16 @@ func TestCompare(t *testing.T) {
 	}
 
 	md := Markdown(res, ReportMeta{Judge: evaluation.Judge{RubricID: "v1-x", PromptID: "p1-x", Model: "m", Settings: "s"}, Labeler: "nikolai", Generated: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)}, rubric.V1)
-	for _, want := range []string{"# Calibration report", "| tone |", "Cohen", "Disagreements", "Not judged with this rubric and model: 1 (`d`)", "Judged as `invalid_response`, so not compared: 1 (`c`)"} {
+	for _, want := range []string{
+		"# Calibration report", "Cohen", "Disagreements",
+		"Not judged with this rubric and model: 1 (`d`)", "Judged as `invalid_response`, so not compared: 1 (`c`)",
+		// Agreement is shown as a count and an interval, not a rounded
+		// percentage: a agrees, b disagrees, and b's tone was discarded.
+		"| order_verification | 1/2 (50.0%) | 9.5–90.5% |",
+		"| tone | 1/1 (100.0%) | 20.7–100.0% |",
+		// Every section heading starts a new block.
+		"\n\n### resolution\n\n",
+	} {
 		if !strings.Contains(md, want) {
 			t.Errorf("report missing %q", want)
 		}
