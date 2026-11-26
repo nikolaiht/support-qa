@@ -149,6 +149,7 @@ CI (`.github/workflows/ci.yml`) runs vet, the tests with a MongoDB service conta
 cmd/support-qa/          CLI: judge, label, calibrate, report, serve, export
 cmd/server/              the dashboard with the published results, on $PORT
 published.go             embeds the dataset and the results for the demo
+vercel.json              runs cmd/server on Vercel
 internal/conversation/   conversation model, JSONL loading, indexed transcripts
 internal/rubric/         versioned rubric and refund policy, pinned fingerprints
 internal/judge/          prompt, response schema, validation, evidence checks, stub
