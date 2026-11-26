@@ -1,5 +1,9 @@
 # support-qa
 
+![A judged support conversation: the transcript with the judge's evidence highlighted, and beside it a verdict and a reason for each question](docs/screenshot.png)
+
+One support conversation, as the judge reviewed it. The highlighted words are the quotes it gave as evidence: green where the agent passed a question, red where they failed one. Beside the transcript are the verdict and the reason for each question, and a note to the agent.
+
 [![ci](https://github.com/nikolaiht/support-qa/actions/workflows/ci.yml/badge.svg)](https://github.com/nikolaiht/support-qa/actions/workflows/ci.yml)
 
 A Go service that scores customer-support conversations, chat and transcribed phone calls, against a versioned quality rubric with an LLM judge. It turns the results into scores, trends and coaching notes, and measures how far the judge can be trusted.
@@ -21,14 +25,20 @@ conversations.jsonl ──► worker pool ──► judge ──► Claude (stru
 
 ## See it without an API key
 
-The judged results are committed, so nothing has to be paid for or set up to look at them:
+The judged results are committed and built into the demo server, so nothing has to be paid for or set up to look at them:
 
 ```bash
 make demo                                             # dashboard on http://localhost:8080; needs only Go
-make report EVALUATIONS=reports/evaluations-v1.jsonl  # the same numbers in the terminal
-docker compose up --build dashboard                   # the dashboard in a container; needs only Docker
+docker compose up --build dashboard                   # the same in a container; needs only Docker
+make report EVALUATIONS=reports/evaluations-v1.jsonl  # the numbers in the terminal
 make test                                             # go vet + go test -race
 ```
+
+The dashboard has three kinds of page, all rendered by the Go service with `html/template` and no JavaScript:
+
+- **What the judge found.** How the agents did on each question, the conversations most worth a talk with the agent, and every conversation.
+- **One conversation.** The transcript with the judge's quotes marked where they were said, and the verdict and reason for each question beside it.
+- **How far to trust it.** How often the judge agrees with the reference, question by question, in plain language, with the sample size in view.
 
 To read instead of run: the [calibration report](reports/calibration-v1.md), the [raw evaluations](reports/evaluations-v1.jsonl) with the model's answers, and [RFC 0001](docs/rfc/0001-llm-judge-for-support-conversations.md) for the design decisions and the alternatives.
 
@@ -40,7 +50,7 @@ To read instead of run: the [calibration report](reports/calibration-v1.md), the
 - **Evidence must be verbatim.** A finding whose quote is not found word for word in the cited turn, at word boundaries, or comes from a speaker the criterion does not allow, is kept as `discarded` and left out of every pass rate. A verbatim quote too short to prove anything (a customer's "ok") is set aside, and the finding stands only if a real quote remains.
 - **Judges never mix.** Every evaluation records its judge: rubric version, prompt fingerprint (instructions, rendering and response schema), model and settings. Changing the prompt or the effort level therefore starts a new series instead of blending into the old one. A report reads exactly one judge: for this build's rubric and prompt, the only judge that has evaluations, or the default judge when several do. Flags choose another, and a choice that matches nothing or leaves several is an error that lists what is stored.
 - **Calibration.** The judge's verdicts are compared with reference labels per criterion: agreement as a count with a 95% interval, Cohen's kappa, confusion matrices, and every disagreement with the judge's rationale. A blind labeling CLI is included for human labels.
-- **Insights.** Pass rates per criterion, channel and topic, weekly trends, and the lowest-scoring conversations with coaching notes. Available as a CLI report, a JSON API and a small dashboard.
+- **Insights.** Pass rates per criterion, channel and topic, weekly trends, and the lowest-scoring conversations with coaching notes. Available as a CLI report, a JSON API and the dashboard.
 
 ## How it is built
 
@@ -48,8 +58,9 @@ To read instead of run: the [calibration report](reports/calibration-v1.md), the
 - Clean shutdown on SIGINT and SIGTERM. Dispatching stops at once, and in-flight calls get a grace period to finish. Every result that comes back is saved on its own deadline, because the call has been paid for. Nothing that was cut off is recorded as a failure, and a second Ctrl-C exits immediately. The dashboard drains in-flight requests before it stops.
 - Idempotent runs: evaluations are upserts keyed on conversation and judge. Resume skips what is already scored, using one query. `-force` re-judges. The store never replaces a scored result with an unscored one, and it checks that in the write itself, so an API outage or a second run at the same time cannot wipe results.
 - Errors are wrapped explicitly. Permanent provider errors (400, 401, 403, 404, 422) stop the run and exit non-zero instead of recording 40 identical failures. Transient errors become a retried outcome. An interruption exits with 130, and any other failure is reported as itself.
-- Small interfaces. The pipeline and the dashboard declare what they need (`pipeline.Evaluator`, `pipeline.Store`, `web.Lister`). The judge depends on the three-method `llm.Provider`, not on the SDK. `store.Store` is the contract that the MongoDB store and the in-memory store are both tested against.
+- Small interfaces. The pipeline and the dashboard declare what they need (`pipeline.Evaluator`, `pipeline.Store`, `web.Reader`). The judge depends on the three-method `llm.Provider`, not on the SDK. `store.Store` is the contract that the MongoDB store and the in-memory store are both tested against.
 - Structured logging with `log/slog`: text in a terminal, JSON in the container.
+- The dashboard is `html/template` and inline SVG. A quote is marked in the transcript by the same function that verifies it (`judge.Locate`), so what is highlighted is exactly what was accepted as evidence. Text from conversations is escaped by the template engine and never treated as markup.
 - Table-driven tests, run with `-race`. The concurrency and shutdown tests use `testing/synctest`, so they are deterministic and do not sleep. The stores share one contract test, which CI runs against a real MongoDB.
 - The published numbers are tied to the data by tests. Every committed raw model answer is replayed through validation and the evidence checks, the calibration report is regenerated and compared with the committed one, and the table below is checked against both.
 
@@ -114,7 +125,7 @@ support-qa judge      -concurrency 4 -call-timeout 3m -grace 30s [-force] [-limi
 support-qa label      -labeler <name>                       blind labeling, resumable
 support-qa calibrate  -labels <file> [-out report.md]
 support-qa report     [-json]
-support-qa serve      [-addr :8080]
+support-qa serve      [-addr :8080] [-data conversations.jsonl] [-labels reference.jsonl]
 support-qa export     [-out evaluations.jsonl]
 
 report, serve, calibrate and export also take:
@@ -130,12 +141,14 @@ make test-mongo  # the store contract tests against the compose MongoDB as well
 make lint        # golangci-lint (config in .golangci.yml)
 ```
 
-CI (`.github/workflows/ci.yml`) runs vet, the tests with a MongoDB service container, an offline end-to-end run that checks what was stored, golangci-lint, and the Docker build with a check that the image serves the committed results.
+CI (`.github/workflows/ci.yml`) runs vet, the tests with a MongoDB service container, an offline end-to-end run that checks what was stored, golangci-lint, and the Docker build with a check that the image serves the published results.
 
 ## Layout
 
 ```
 cmd/support-qa/          CLI: judge, label, calibrate, report, serve, export
+cmd/server/              the dashboard with the published results, on $PORT
+published.go             embeds the dataset and the results for the demo
 internal/conversation/   conversation model, JSONL loading, indexed transcripts
 internal/rubric/         versioned rubric and refund policy, pinned fingerprints
 internal/judge/          prompt, response schema, validation, evidence checks, stub
@@ -146,7 +159,8 @@ internal/pipeline/       worker pool, deadlines, graceful shutdown, resume
 internal/store/          MongoDB and in-memory stores, shared contract test
 internal/insights/       pass rates, breakdowns, weekly trends, coaching list
 internal/calibration/    labels, agreement and kappa, confusion matrices, report, labeling CLI
-internal/web/            dashboard and JSON API
+internal/web/            dashboard pages, evidence highlighting, JSON API
+internal/demo/           the dashboard over the embedded published results
 data/                    synthetic conversations and reference labels
 docs/rfc/                design RFC
 reports/                 calibration report and evaluation export

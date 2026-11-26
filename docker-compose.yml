@@ -13,13 +13,14 @@ services:
       timeout: 5s
       retries: 10
 
-  # The dashboard with the committed results. Needs no database and no API
-  # key. For a dashboard on your own judge runs: make serve.
+  # The dashboard with the published results, which are built into the
+  # binary. Needs no database and no API key. For a dashboard on your own
+  # judge runs: make serve.
   dashboard:
     build: .
-    command: ["serve", "-evaluations", "/reports/evaluations-v1.jsonl"]
+    entrypoint: ["/server"]
     environment:
-      SUPPORT_QA_LOG_FORMAT: json
+      PORT: "8080"
     ports:
       - "127.0.0.1:8080:8080"
 

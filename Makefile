@@ -1,4 +1,4 @@
-.PHONY: build test test-mongo lint up down demo judge judge-stub label calibrate calibrate-human report serve export
+.PHONY: build test test-mongo lint up down demo screenshot judge judge-stub label calibrate calibrate-human report serve export
 
 LABELER ?= nikolai
 
@@ -39,10 +39,22 @@ up:
 down:
 	docker compose down
 
-# The dashboard with the committed results. Needs only Go: no API key, no
-# database.
+# The dashboard with the published results, on http://localhost:8080. Needs
+# only Go: no API key, no database.
 demo:
-	go run ./cmd/support-qa serve -evaluations reports/evaluations-v1.jsonl
+	go run ./cmd/server
+
+CHROME ?= /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+
+# Regenerates the screenshot at the top of the README from the published
+# results. Needs Google Chrome: set CHROME to its path on other systems.
+screenshot:
+	go build -o bin/server ./cmd/server
+	bin/server -addr 127.0.0.1:8765 & trap "kill $$!" EXIT; \
+	curl -fsS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://127.0.0.1:8765/healthz && \
+	"$(CHROME)" --headless --hide-scrollbars --blink-settings=preferredColorScheme=1 \
+		--force-device-scale-factor=2 --window-size=1280,900 \
+		--screenshot=docs/screenshot.png http://127.0.0.1:8765/conversations/conv-001
 
 judge: up
 	go run ./cmd/support-qa judge $(ARGS)

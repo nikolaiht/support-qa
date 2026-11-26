@@ -85,7 +85,13 @@ Runs are idempotent. The key is conversation and judge, and writes are upserts. 
 
 The judge depends on the three-method `llm.Provider` interface (`Complete`, `Model`, `Settings`), not on the SDK. Tests use a scripted fake that also records peak concurrency. An offline `stub` provider lets anyone run the whole pipeline without an API key, under its own model name so stub results never mix with real ones.
 
-The pipeline and the dashboard declare the interfaces they need (`pipeline.Store`, `pipeline.Evaluator`, `web.Lister`). `store.Store` is the full contract, and MongoDB and an in-memory store both pass the same contract test: a round trip compared with `reflect.DeepEqual`, the replace rule above, and the judge listing. CI runs it against a real MongoDB service container. The in-memory store also serves a JSONL export, so the read commands and the dashboard work on published results without a database.
+The pipeline and the dashboard declare the interfaces they need (`pipeline.Store`, `pipeline.Evaluator`, `web.Reader`). `store.Store` is the full contract, and MongoDB and an in-memory store both pass the same contract test: a round trip compared with `reflect.DeepEqual`, the replace rule above, and the judge listing. CI runs it against a real MongoDB service container. The in-memory store also serves a JSONL export, so the read commands and the dashboard work on published results without a database.
+
+### Dashboard
+
+The dashboard is rendered by the service with `html/template` and inline SVG, and has no JavaScript. It shows what the judge found across the conversations, each conversation with the judge's quotes marked in the transcript, and how far the judge agrees with the reference labels. A quote is marked by the same function that verifies it (`judge.Locate`), so the page cannot show evidence that verification rejected.
+
+A second command, `cmd/server`, serves the dashboard over the published dataset and results, which are embedded in the binary. It takes its port from `PORT` and needs no files, database or API key, so it can run on any host that starts a web service.
 
 ### Storage
 
