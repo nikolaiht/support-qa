@@ -1,0 +1,26 @@
+{{define "main"}}
+<h1>{{.Heading}}</h1>
+<p class="lede">{{.When}}. {{if .Score}}The agent passed {{.Score}} questions that applied.{{else}}{{.Status}}{{end}}</p>
+{{if .Detail}}<p class="hint">What went wrong: {{.Detail}}</p>{{end}}
+
+<div class="reading">
+  <section class="sheet" aria-label="Transcript">
+    {{range .Turns}}{{template "turn" .}}{{end}}
+  </section>
+  <section class="notes" aria-label="The judge's verdicts">
+    {{if .Note}}
+    <div class="coaching">
+      <h2>Note to the agent</h2>
+      <p>{{.Note}}</p>
+    </div>
+    {{end}}
+    {{range .Findings}}{{template "finding" .}}{{end}}
+    {{if .Findings}}<p class="hint">Highlighted words are the quotes a verdict rests on: <mark class="pass">passed</mark> <mark class="fail">failed</mark> <mark class="mixed">used for both</mark></p>{{end}}
+  </section>
+</div>
+
+<nav class="pager" aria-label="Other conversations">
+  {{with .Prev}}<a rel="prev" href="/conversations/{{.ID}}">Previous: {{.Heading}}</a>{{end}}
+  {{with .Next}}<a rel="next" href="/conversations/{{.ID}}">Next: {{.Heading}}</a>{{end}}
+</nav>
+{{end}}

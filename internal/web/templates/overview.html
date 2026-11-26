@@ -1,0 +1,82 @@
+{{define "main"}}
+<h1>What an AI judge found in {{.Judged}} support conversations</h1>
+<p class="lede">It read each conversation and answered the same {{.Questions}} questions about how the agent handled it. Every verdict has to quote the conversation word for word. A verdict whose quote is not there is thrown out.</p>
+<p class="lede">{{.Scored}} of {{.Judged}} conversations were scored{{if .Unscored}}, and {{.Unscored}} could not be scored{{end}}. On average, an agent passed {{.MeanScore}} of the questions that applied.</p>
+
+{{with .Example}}
+<section class="example" aria-labelledby="example-heading">
+  <h2 id="example-heading">One verdict, where it was said</h2>
+  <p class="hint">The highlighted words are the judge's evidence. From <a href="/conversations/{{.ID}}">{{.Heading}}</a>.</p>
+  <div class="reading">
+    <div class="sheet">{{range .Turns}}{{template "turn" .}}{{end}}</div>
+    <div class="notes">{{template "finding" .Finding}}</div>
+  </div>
+</section>
+{{end}}
+
+<section aria-labelledby="criteria-heading">
+  <h2 id="criteria-heading">How the agents did, question by question</h2>
+  <p class="hint">The bar is the share of conversations that passed, among those where the question applied. The line beside it follows that share week by week.</p>
+  <table class="criteria">
+    <thead><tr><th scope="col">Question</th><th scope="col" colspan="2">Passed</th><th scope="col" class="num">Did not apply</th><th scope="col" class="num">Thrown out</th><th scope="col">Week by week</th></tr></thead>
+    <tbody>
+    {{range .Criteria}}
+    <tr>
+      <th scope="row">{{.Title}}<span class="question">{{.Question}}</span></th>
+      <td class="bar-cell"><svg class="bar" viewBox="0 0 100 8" preserveAspectRatio="none" role="img" aria-label="{{.Rate}} passed"><rect class="track" width="100" height="8"/><rect class="fill" width="{{.Percent}}" height="8"/></svg></td>
+      <td class="num">{{.Pass}} of {{.Applicable}} <span class="rate">{{.Rate}}</span></td>
+      <td class="num">{{.NotApplicable}}</td>
+      <td class="num">{{.Discarded}}</td>
+      <td>{{.Trend}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+
+{{if .Weakest}}
+<section aria-labelledby="weakest-heading">
+  <h2 id="weakest-heading">Conversations worth a talk with the agent</h2>
+  <p class="hint">The lowest scores, with the judge's note to the agent.</p>
+  <ol class="weakest">
+    {{range .Weakest}}
+    <li>
+      <p class="what"><a href="/conversations/{{.ID}}">{{.Heading}}</a> <span class="when">{{.When}}</span> <span class="score">{{.Score}} passed</span></p>
+      {{if .Failed}}<ul class="uses">{{range .Failed}}<li class="fail">{{.}}: failed</li>{{end}}</ul>{{end}}
+      <p class="note">{{.Note}}</p>
+    </li>
+    {{end}}
+  </ol>
+</section>
+{{end}}
+
+<section aria-labelledby="all-heading">
+  <h2 id="all-heading">Every conversation</h2>
+  <table class="all">
+    <thead><tr><th scope="col">Conversation</th><th scope="col">Date</th><th scope="col" class="num">Passed</th><th scope="col">Failed on</th></tr></thead>
+    <tbody>
+    {{range .All}}
+    <tr>
+      <th scope="row"><a href="/conversations/{{.ID}}">{{.Heading}}</a></th>
+      <td>{{.When}}</td>
+      <td class="num">{{if .Score}}{{.Score}}{{else}}{{.Status}}{{end}}</td>
+      <td>{{range $i, $f := .Failed}}{{if $i}}, {{end}}{{$f}}{{end}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+
+{{range .Breakdowns}}{{if .Rows}}
+<section>
+  <h2>Share that passed, by {{.Name}}</h2>
+  <table class="breakdown">
+    <thead><tr><th scope="col">{{.Name}}</th>{{range .Columns}}<th scope="col" class="num">{{.}}</th>{{end}}</tr></thead>
+    <tbody>
+    {{range .Rows}}<tr><th scope="row">{{.Label}}</th>{{range .Rates}}<td class="num">{{.}}</td>{{end}}</tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+{{end}}{{end}}
+{{end}}

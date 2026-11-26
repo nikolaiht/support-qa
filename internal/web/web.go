@@ -1,105 +1,110 @@
-// Package web serves a small read-only dashboard of scores and trends per
-// criterion, plus the same data as JSON.
+// Package web serves the dashboard: what the judge found across the
+// conversations, each judged conversation with its evidence marked in the
+// transcript, and how far the judge can be trusted. Pages are rendered on
+// the server with html/template and need no JavaScript. The overview's
+// numbers are also available as JSON.
 package web
 
 import (
+	"bytes"
 	"context"
 	"embed"
 	"encoding/json"
-	"fmt"
 	"html/template"
 	"log/slog"
 	"net/http"
-	"strings"
-	"time"
 
+	"github.com/nikolaiht/support-qa/internal/calibration"
+	"github.com/nikolaiht/support-qa/internal/conversation"
 	"github.com/nikolaiht/support-qa/internal/evaluation"
 	"github.com/nikolaiht/support-qa/internal/insights"
 	"github.com/nikolaiht/support-qa/internal/rubric"
 	"github.com/nikolaiht/support-qa/internal/store"
 )
 
-//go:embed dashboard.html
+//go:embed templates static
 var files embed.FS
 
-var page = template.Must(template.New("dashboard.html").Funcs(template.FuncMap{
-	"pct":       pct,
-	"sparkline": sparkline,
-	"date":      func(t time.Time) string { return t.Format("2 Jan") },
-	"mul100":    func(f float64) float64 { return f * 100 },
-}).ParseFS(files, "dashboard.html"))
+// pages holds one template set per page: the shared layout plus the page.
+var pages = func() map[string]*template.Template {
+	out := map[string]*template.Template{}
+	for _, name := range []string{"overview", "conversation", "trust"} {
+		out[name] = template.Must(template.New("layout.html").ParseFS(files, "templates/layout.html", "templates/"+name+".html"))
+	}
+	return out
+}()
 
-// Lister is the read side of a store.
-type Lister interface {
+// Reader is the read side of a store.
+type Reader interface {
 	List(ctx context.Context, f store.Filter) ([]evaluation.Evaluation, error)
+	Get(ctx context.Context, id string) (evaluation.Evaluation, bool, error)
 }
 
-// Server renders insights for one judge's evaluations.
+// Server renders one judge's evaluations of a set of conversations.
 type Server struct {
-	Store  Lister
+	Store  Reader
 	Rubric rubric.Rubric
 	Judge  evaluation.Judge
+	// Conversations are the transcripts the evaluations refer to.
+	Conversations []conversation.Conversation
+	// Reference holds the labels the judge is compared with on the trust
+	// page, and ReferenceSource says how they were made. Without labels the
+	// page explains how to add them.
+	Reference       []calibration.Label
+	ReferenceSource string
+	// About is one sentence on what the data is, shown on every page.
+	About  string
 	Logger *slog.Logger
 }
 
 // Handler returns the HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", s.dashboard)
+	mux.HandleFunc("GET /{$}", s.overview)
+	mux.HandleFunc("GET /conversations/{id}", s.conversation)
+	mux.HandleFunc("GET /trust", s.trust)
 	mux.HandleFunc("GET /api/insights", s.api)
+	mux.Handle("GET /static/", http.FileServerFS(files))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	return mux
 }
 
-func (s *Server) report(ctx context.Context) (insights.Report, error) {
-	evs, err := s.Store.List(ctx, store.ForJudge(s.Judge))
-	if err != nil {
-		return insights.Report{}, err
-	}
-	return insights.Build(evs, 8), nil
-}
-
-type view struct {
-	Report   insights.Report
-	Judge    evaluation.Judge
-	Criteria []rubric.Criterion
-	Channels []string
-	Topics   []string
-	Scored   int
-	Unscored []outcomeCount
-}
-
-type outcomeCount struct {
-	Outcome evaluation.Outcome
-	N       int
-}
-
-func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
-	rep, err := s.report(r.Context())
+func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
+	evs, err := s.Store.List(r.Context(), store.ForJudge(s.Judge))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	v := view{
-		Report: rep, Judge: s.Judge, Criteria: s.Rubric.Criteria,
-		Channels: insights.SortedKeys(rep.ByChannel), Topics: insights.SortedKeys(rep.ByTopic),
-		Scored: rep.Outcomes[evaluation.OutcomeScored],
+	s.render(w, "overview", s.overviewView(evs))
+}
+
+func (s *Server) conversation(w http.ResponseWriter, r *http.Request) {
+	i := s.find(r.PathValue("id"))
+	if i < 0 {
+		http.NotFound(w, r)
+		return
 	}
-	for _, o := range evaluation.Outcomes {
-		if n := rep.Outcomes[o]; o != evaluation.OutcomeScored && n > 0 {
-			v.Unscored = append(v.Unscored, outcomeCount{Outcome: o, N: n})
-		}
+	ev, judged, err := s.Store.Get(r.Context(), evaluation.Key(s.Conversations[i].ID, s.Judge))
+	if err != nil {
+		s.fail(w, r, err)
+		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := page.Execute(w, v); err != nil {
-		s.Logger.Error("render dashboard", "err", err)
+	s.render(w, "conversation", s.conversationView(i, ev, judged))
+}
+
+func (s *Server) trust(w http.ResponseWriter, r *http.Request) {
+	evs, err := s.Store.List(r.Context(), store.ForJudge(s.Judge))
+	if err != nil {
+		s.fail(w, r, err)
+		return
 	}
+	s.render(w, "trust", s.trustView(evs))
 }
 
 func (s *Server) api(w http.ResponseWriter, r *http.Request) {
-	rep, err := s.report(r.Context())
+	evs, err := s.Store.List(r.Context(), store.ForJudge(s.Judge))
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -107,57 +112,35 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(rep); err != nil {
+	if err := enc.Encode(insights.Build(evs, coachingLimit)); err != nil {
 		s.Logger.Error("encode insights", "err", err)
 	}
 }
 
+// render executes the page into a buffer first, so a template error becomes
+// a 500 instead of half a page with status 200.
+func (s *Server) render(w http.ResponseWriter, name string, data any) {
+	var buf bytes.Buffer
+	if err := pages[name].Execute(&buf, data); err != nil {
+		s.Logger.Error("render page", "page", name, "err", err)
+		http.Error(w, "could not render the page", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = buf.WriteTo(w)
+}
+
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
-	s.Logger.Error("load insights", "path", r.URL.Path, "err", err)
+	s.Logger.Error("load evaluations", "path", r.URL.Path, "err", err)
 	http.Error(w, "could not load evaluations", http.StatusInternalServerError)
 }
 
-func pct(t insights.Tally) string {
-	rate, ok := t.PassRate()
-	if !ok {
-		return "–"
-	}
-	return fmt.Sprintf("%.0f%%", rate*100)
-}
-
-// sparkline draws weekly pass rates for one criterion as inline SVG. Weeks
-// where the criterion never applied leave a gap rather than a fake zero.
-func sparkline(weeks []insights.Week, criterionID string) template.HTML {
-	const w, h, pad = 160.0, 36.0, 3.0
-	if len(weeks) == 0 {
-		return ""
-	}
-	step := 0.0
-	if len(weeks) > 1 {
-		step = (w - 2*pad) / float64(len(weeks)-1)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, `<svg class="spark" viewBox="0 0 %.0f %.0f" role="img" aria-label="weekly pass rate">`, w, h)
-	// Faint lines at 100% and 0% give the trend a fixed scale.
-	fmt.Fprintf(&b, `<line x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/><line x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/>`, pad, w, pad, h-pad, w, h-pad)
-	var path strings.Builder
-	pen := false
-	for i, wk := range weeks {
-		rate, ok := wk.Criteria[criterionID].PassRate()
-		if !ok {
-			pen = false
-			continue
+// find returns the index of the conversation with the given id, or -1.
+func (s *Server) find(id string) int {
+	for i, c := range s.Conversations {
+		if c.ID == id {
+			return i
 		}
-		x := pad + float64(i)*step
-		y := pad + (1-rate)*(h-2*pad)
-		if pen {
-			fmt.Fprintf(&path, " L%.1f %.1f", x, y)
-		} else {
-			fmt.Fprintf(&path, " M%.1f %.1f", x, y)
-			pen = true
-		}
-		fmt.Fprintf(&b, `<circle cx="%.1f" cy="%.1f" r="2"><title>%s: %.0f%%</title></circle>`, x, y, wk.Start.Format("2 Jan"), rate*100)
 	}
-	fmt.Fprintf(&b, `<path d="%s"/></svg>`, strings.TrimSpace(path.String()))
-	return template.HTML(b.String()) //nolint:gosec // built only from numbers and formatted dates
+	return -1
 }

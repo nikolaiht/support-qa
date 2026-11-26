@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -259,6 +258,19 @@ func readConversations(path string) ([]conversation.Conversation, error) {
 	return cs, nil
 }
 
+func readLabels(path string) ([]calibration.Label, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	labels, err := calibration.ReadLabels(f, rubric.Current)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return labels, nil
+}
+
 func cmdJudge(ctx context.Context, args []string, std stdio, log *slog.Logger) error {
 	fs := newFlagSet("judge", std)
 	var mf mongoFlags
@@ -382,12 +394,7 @@ func cmdCalibrate(ctx context.Context, args []string, std stdio, log *slog.Logge
 	if *labelsPath == "" {
 		return errors.New("-labels is required")
 	}
-	f, err := os.Open(*labelsPath)
-	if err != nil {
-		return err
-	}
-	labels, err := calibration.ReadLabels(f, rubric.Current)
-	_ = f.Close()
+	labels, err := readLabels(*labelsPath)
 	if err != nil {
 		return err
 	}
@@ -504,8 +511,21 @@ func cmdServe(ctx context.Context, args []string, std stdio, log *slog.Logger) e
 	var rf readFlags
 	rf.register(fs)
 	addr := fs.String("addr", envOr("SUPPORT_QA_ADDR", ":8080"), "listen address (env SUPPORT_QA_ADDR)")
+	data := fs.String("data", "data/conversations.jsonl", "the conversations that were judged, for the transcripts")
+	labelsPath := fs.String("labels", "", "reference labels to compare the judge with on the trust page")
+	source := fs.String("source", "", "how the reference labels were made, shown on the trust page")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	convs, err := readConversations(*data)
+	if err != nil {
+		return err
+	}
+	var labels []calibration.Label
+	if *labelsPath != "" {
+		if labels, err = readLabels(*labelsPath); err != nil {
+			return err
+		}
 	}
 	st, err := rf.open(ctx)
 	if err != nil {
@@ -524,35 +544,11 @@ func cmdServe(ctx context.Context, args []string, std stdio, log *slog.Logger) e
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Handler:           (&web.Server{Store: st, Rubric: rubric.Current, Judge: id, Logger: log}).Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// Request contexts deliberately do not derive from the signal
-		// context: Shutdown drains in-flight requests, which must not be
-		// cancelled the moment the signal arrives.
-	}
-	errc := make(chan error, 1)
-	go func() {
-		log.Info("serving dashboard", "addr", ln.Addr().String(), "rubric", id.RubricID, "prompt", id.PromptID, "model", id.Model, "settings", id.Settings)
-		errc <- srv.Serve(ln)
-	}()
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-	}
-	log.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
-	}
-	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	log.Info("serving dashboard", "addr", ln.Addr().String(), "rubric", id.RubricID, "prompt", id.PromptID, "model", id.Model, "settings", id.Settings)
+	return web.Serve(ctx, ln, (&web.Server{
+		Store: st, Rubric: rubric.Current, Judge: id, Conversations: convs,
+		Reference: labels, ReferenceSource: *source, Logger: log,
+	}).Handler(), log)
 }
 
 func cmdExport(ctx context.Context, args []string, std stdio, log *slog.Logger) error {

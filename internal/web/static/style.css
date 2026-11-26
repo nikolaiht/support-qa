@@ -1,0 +1,223 @@
+/* A marked-up transcript: the conversation is a sheet of paper, the judge's
+   evidence is highlighter on it, and everything around it stays quiet. */
+
+:root {
+  --paper: #f3f5f2;
+  --sheet: #ffffff;
+  --ink: #16252b;
+  --soft: #58676c;
+  --rule: #d8ded9;
+  --pass: #17683f;
+  --pass-mark: #c2ebcf;
+  --fail: #a52d25;
+  --fail-mark: #f8ccc6;
+  --mixed-mark: #f2e3a6;
+  --neutral-mark: #e1e6e3;
+
+  --read: Charter, "Bitstream Charter", "Sitka Text", Cambria, serif;
+  --ui: Seravek, "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", source-sans-pro, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #111a1c;
+    --sheet: #182326;
+    --ink: #e7edea;
+    --soft: #9ba8ab;
+    --rule: #2b383c;
+    --pass: #8fdbae;
+    --pass-mark: #1e4a35;
+    --fail: #f2a9a1;
+    --fail-mark: #5b2723;
+    --mixed-mark: #55481b;
+    --neutral-mark: #2a3539;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.5 var(--ui);
+}
+
+main, header.site, footer.site {
+  max-width: 70rem;
+  margin: 0 auto;
+  padding: 0 1.5rem;
+}
+
+a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+a:hover { text-decoration-thickness: 2px; }
+a:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; border-radius: 2px; }
+
+/* Site header and footer */
+
+header.site {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  padding-top: 1.25rem;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--rule);
+}
+header.site .name { font-weight: 700; text-decoration: none; }
+header.site nav { display: flex; flex-wrap: wrap; gap: 0.25rem 1.5rem; }
+header.site nav a { text-decoration: none; color: var(--soft); }
+header.site nav a:hover { color: var(--ink); }
+header.site nav a[aria-current="page"] { color: var(--ink); box-shadow: 0 2px 0 var(--ink); }
+
+footer.site {
+  margin-top: 4rem;
+  padding-top: 1rem;
+  padding-bottom: 3rem;
+  border-top: 1px solid var(--rule);
+  color: var(--soft);
+  font-size: 0.875rem;
+}
+footer.site p { margin: 0 0 0.25rem; max-width: 52rem; }
+
+/* Headings and running text */
+
+h1 {
+  margin: 2.75rem 0 1rem;
+  max-width: 22em;
+  font: 600 2.375rem/1.15 var(--read);
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+h2 { margin: 3.25rem 0 0.25rem; font: 600 1.3125rem/1.3 var(--ui); }
+h3 { margin: 0; font: 600 1rem/1.35 var(--ui); }
+
+.lede { margin: 0 0 0.5rem; max-width: 42rem; font: 1.1875rem/1.5 var(--read); }
+.hint { margin: 0 0 1rem; max-width: 44rem; color: var(--soft); }
+.caveat {
+  margin: 1.25rem 0 0;
+  max-width: 42rem;
+  padding: 0.75rem 1rem;
+  border-left: 3px solid var(--ink);
+  background: var(--sheet);
+}
+.prose p { max-width: 42rem; margin: 0.5rem 0 0; }
+code { font-size: 0.9em; }
+
+/* The transcript and the verdicts beside it */
+
+.reading {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 2.5rem;
+  align-items: start;
+  margin-top: 1.75rem;
+}
+
+.sheet {
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  padding: 0.75rem 1.75rem;
+}
+
+.turn {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  gap: 0 1rem;
+  padding: 0.9rem 0;
+  border-top: 1px solid var(--rule);
+  scroll-margin-top: 1rem;
+}
+.turn:first-child { border-top: 0; }
+.turn .who { padding-top: 0.2rem; color: var(--soft); font-size: 0.875rem; }
+.turn .who .n { display: inline-block; min-width: 1.4em; color: var(--soft); font-weight: 400; font-variant-numeric: tabular-nums; }
+.turn.agent .who { color: var(--ink); font-weight: 600; }
+.turn .said p { margin: 0; font: 1.0625rem/1.6 var(--read); overflow-wrap: anywhere; }
+.turn:target { box-shadow: -1.75rem 0 0 var(--sheet), -1.95rem 0 0 var(--ink); }
+
+mark {
+  color: inherit;
+  padding: 0.12em 0;
+  border-radius: 2px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+mark.pass { background: var(--pass-mark); }
+mark.fail { background: var(--fail-mark); }
+mark.mixed { background: var(--mixed-mark); }
+mark.neutral { background: var(--neutral-mark); }
+
+/* What a marked passage was used for */
+.uses { display: flex; flex-wrap: wrap; gap: 0.15rem 1rem; margin: 0.4rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; color: var(--soft); }
+.uses li::before { content: ""; display: inline-block; width: 0.6em; height: 0.6em; margin-right: 0.4em; border-radius: 1px; background: var(--neutral-mark); }
+.uses li.pass { color: var(--pass); }
+.uses li.fail { color: var(--fail); }
+.uses li.pass::before { background: var(--pass-mark); }
+.uses li.fail::before { background: var(--fail-mark); }
+
+.notes { position: sticky; top: 1rem; }
+.notes > .hint { margin-top: 1rem; font-size: 0.875rem; }
+
+.finding { padding: 0.85rem 0; border-top: 1px solid var(--rule); }
+.finding:first-child { border-top: 0; padding-top: 0; }
+.finding h3 { display: flex; justify-content: space-between; gap: 1rem; }
+.finding .verdict { font-weight: 600; white-space: nowrap; }
+.finding.pass .verdict { color: var(--pass); }
+.finding.fail .verdict { color: var(--fail); }
+.finding.neutral .verdict, .finding.discarded .verdict { color: var(--soft); }
+.finding p { margin: 0.3rem 0 0; }
+.finding .question { color: var(--soft); font-size: 0.875rem; }
+.finding .aside { color: var(--soft); font-size: 0.875rem; }
+.finding .differs { color: var(--ink); font-weight: 600; }
+
+.coaching { margin-bottom: 1.25rem; padding: 0.9rem 1rem; background: var(--sheet); border: 1px solid var(--rule); }
+.coaching h2 { margin: 0 0 0.25rem; font-size: 1rem; }
+.coaching p { margin: 0; font: 1rem/1.55 var(--read); }
+
+.pager { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 2rem; margin-top: 2.5rem; }
+.pager a[rel="next"] { margin-left: auto; }
+
+/* Tables */
+
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 0.6rem 1rem 0.6rem 0; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; font-weight: 400; }
+thead th { color: var(--soft); font-size: 0.875rem; vertical-align: bottom; }
+tbody th { font-weight: 600; }
+.num { text-align: right; white-space: nowrap; }
+td:last-child, th:last-child { padding-right: 0; }
+.question { display: block; max-width: 30rem; color: var(--soft); font-size: 0.875rem; font-weight: 400; }
+.rate { display: inline-block; min-width: 3.4em; color: var(--soft); }
+.all tbody th { font-weight: 400; }
+
+.bar-cell { width: 28%; min-width: 7rem; padding-top: 1rem; }
+.agreement .bar-cell { padding-top: 0.8rem; }
+.bar { display: block; width: 100%; height: 0.5rem; }
+.bar.range { height: 0.875rem; }
+.bar .track { fill: var(--rule); }
+.bar .fill { fill: var(--pass); }
+.bar .whisker { stroke: var(--ink); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+
+.spark { display: block; width: 10rem; height: 2.25rem; }
+.spark path { fill: none; stroke: var(--ink); stroke-width: 1.5; }
+.spark circle { fill: var(--ink); }
+.spark line { stroke: var(--rule); stroke-width: 1; }
+
+/* Lists of conversations */
+
+.weakest, .differences { margin: 0; padding: 0; list-style: none; }
+.weakest > li, .differences > li { padding: 0.9rem 0; border-top: 1px solid var(--rule); }
+.weakest .what, .differences .what { margin: 0; }
+.weakest .what a { font-weight: 600; }
+.weakest .when, .weakest .score { margin-left: 0.75rem; color: var(--soft); }
+.weakest .note, .differences .note { margin: 0.35rem 0 0; max-width: 46rem; font: 1rem/1.55 var(--read); }
+
+@media (max-width: 52rem) {
+  h1 { font-size: 1.875rem; }
+  .reading { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .notes { position: static; }
+  .sheet { padding: 0.5rem 1rem; }
+  .turn { grid-template-columns: minmax(0, 1fr); }
+  .turn:target { box-shadow: -1rem 0 0 var(--sheet), -1.2rem 0 0 var(--ink); }
+  table { display: block; overflow-x: auto; }
+}

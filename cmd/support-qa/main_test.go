@@ -136,6 +136,8 @@ func TestRunExitCodes(t *testing.T) {
 		},
 		{name: "store unreachable", args: []string{"report", "-mongo-uri", noMongo}, want: 1, wantStderr: "mongodb"},
 		{name: "export file missing", args: []string{"report", "-evaluations", "nowhere.jsonl"}, want: 1, wantStderr: "nowhere.jsonl"},
+		{name: "serve needs the transcripts", args: []string{"serve", "-evaluations", committedEvaluations, "-data", "nowhere.jsonl"}, want: 1, wantStderr: "nowhere.jsonl"},
+		{name: "serve with unreadable labels", args: []string{"serve", "-evaluations", committedEvaluations, "-data", conversations, "-labels", "nowhere.jsonl"}, want: 1, wantStderr: "nowhere.jsonl"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -378,8 +380,10 @@ func TestServeFromCommittedExportAndShutDown(t *testing.T) {
 	var out, errOut syncBuffer
 	done := make(chan int, 1)
 	go func() {
-		done <- run(ctx, []string{"serve", "-addr", "127.0.0.1:0", "-evaluations", committedEvaluations},
-			stdio{in: strings.NewReader(""), out: &out, err: &errOut})
+		done <- run(ctx, []string{
+			"serve", "-addr", "127.0.0.1:0", "-evaluations", committedEvaluations,
+			"-data", conversations, "-labels", referenceLabels, "-source", referenceSource,
+		}, stdio{in: strings.NewReader(""), out: &out, err: &errOut})
 	}()
 
 	// The command logs the address it listens on.
@@ -400,9 +404,11 @@ func TestServeFromCommittedExportAndShutDown(t *testing.T) {
 	}
 
 	for path, want := range map[string]string{
-		"/healthz":      "ok",
-		"/":             "Support conversation quality",
-		"/api/insights": `"evaluations": 40`,
+		"/healthz":                "ok",
+		"/":                       "What an AI judge found in 40 support conversations",
+		"/conversations/conv-001": `<mark class="fail"`,
+		"/trust":                  "195 of 200 verdicts",
+		"/api/insights":           `"evaluations": 40`,
 	} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+path, nil)
 		if err != nil {

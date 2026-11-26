@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} – support-qa</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="site">
+  <a class="name" href="/">support-qa</a>
+  <nav aria-label="Pages">
+    <a href="/"{{if eq .Active "overview"}} aria-current="page"{{end}}>What the judge found</a>
+    <a href="/trust"{{if eq .Active "trust"}} aria-current="page"{{end}}>How far to trust it</a>
+  </nav>
+</header>
+<main>
+{{template "main" .}}
+</main>
+<footer class="site">
+  {{if .About}}<p>{{.About}}</p>{{end}}
+  <p>Judged by {{.Judge.Model}} ({{.Judge.Settings}}) with rubric {{.Judge.RubricID}} and prompt {{.Judge.PromptID}}. <a href="/api/insights">The overview's numbers as JSON</a>.</p>
+</footer>
+</body>
+</html>
+{{define "turn"}}
+<div class="turn{{if .Agent}} agent{{end}}" id="turn-{{.Index}}">
+  <div class="who"><span class="n">{{.Index}}</span> {{.Speaker}}</div>
+  <div class="said">
+    <p>{{range .Segments}}{{if .Uses}}<mark class="{{.Kind}}" title="{{range $i, $u := .Uses}}{{if $i}}; {{end}}{{$u.Criterion}}: {{$u.Word}}{{end}}">{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</p>
+    {{if .Uses}}<ul class="uses">{{range .Uses}}<li class="{{.Kind}}">{{.Criterion}}: {{.Verdict}}</li>{{end}}</ul>{{end}}
+  </div>
+</div>
+{{end}}
+{{define "finding"}}
+<article class="finding {{.Kind}}">
+  <h3>{{.Title}} <span class="verdict">{{if .ThrownOut}}Thrown out{{else}}{{.Verdict}}{{end}}</span></h3>
+  <p class="question">{{.Question}}</p>
+  <p>{{.Rationale}}</p>
+  {{if .ThrownOut}}
+  <p class="aside">The judge said “{{.Verdict}}”, but {{.ThrownOut}}, so the verdict does not count.</p>
+  {{if .Evidence}}<p class="aside">It quoted {{range $i, $e := .Evidence}}{{if $i}}, {{end}}“{{$e.Quote}}” in <a href="{{$.Base}}#turn-{{$e.Turn}}">turn {{$e.Turn}}</a>{{end}}.</p>{{end}}
+  {{else if .Turns}}
+  <p class="aside">Rests on {{range $i, $t := .Turns}}{{if $i}}, {{end}}<a href="{{$.Base}}#turn-{{$t}}">turn {{$t}}</a>{{end}}.</p>
+  {{end}}
+  {{if .Ignored}}<p class="aside">Set aside as too short to prove anything: {{range $i, $e := .Ignored}}{{if $i}}, {{end}}“{{$e.Quote}}”{{end}}.</p>{{end}}
+  {{if .Reference}}<p class="aside differs">The reference says: {{.Reference}}.</p>{{end}}
+</article>
+{{end}}

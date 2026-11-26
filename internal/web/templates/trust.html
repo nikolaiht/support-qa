@@ -1,0 +1,53 @@
+{{define "main"}}
+{{if not .HasReference}}
+<h1>How far to trust the judge</h1>
+<p class="lede">No reference labels are loaded, so there is nothing to compare the judge with yet.</p>
+<p class="hint">Start the server with <code>-labels</code> and a file of reference verdicts for the same conversations. <code>support-qa label</code> makes one.</p>
+{{else}}
+<h1>The judge agreed with the reference on {{.Agreed}} of {{.Pairs}} verdicts</h1>
+<p class="lede">The reference is a second set of verdicts on the same {{.Compared}} conversations{{if .Source}}: {{.Source}}{{end}}. Where the two agree, the judge can be relied on for conversations like these. Where they differ, someone has to read the conversation.</p>
+{{if .About}}<p class="caveat">{{.About}} Read the figures below as a starting point, not as proof of how the judge does on real conversations.</p>{{end}}
+
+<section aria-labelledby="agreement-heading">
+  <h2 id="agreement-heading">Agreement, question by question</h2>
+  <p class="hint">The bar is how often the judge and the reference gave the same verdict. The line across its end is the range the true figure could plausibly lie in, given how few conversations were compared.</p>
+  <table class="agreement">
+    <thead><tr><th scope="col">Question</th><th scope="col" colspan="2">Same verdict</th><th scope="col" class="num">Plausible range</th><th scope="col" class="num">Kappa</th></tr></thead>
+    <tbody>
+    {{range .Rows}}
+    <tr>
+      <th scope="row">{{.Title}}</th>
+      <td class="bar-cell"><svg class="bar range" viewBox="0 0 100 14" preserveAspectRatio="none" role="img" aria-label="{{.Rate}}, plausibly between {{.Low}} and {{.High}}"><rect class="track" y="3" width="100" height="8"/><rect class="fill" y="3" width="{{.Percent}}" height="8"/><line class="whisker" x1="{{.LowX}}" x2="{{.HighX}}" y1="7" y2="7"/><line class="whisker" x1="{{.LowX}}" x2="{{.LowX}}" y1="1" y2="13"/><line class="whisker" x1="{{.HighX}}" x2="{{.HighX}}" y1="1" y2="13"/></svg></td>
+      <td class="num">{{.Agreed}} of {{.Pairs}} <span class="rate">{{.Rate}}</span></td>
+      <td class="num">{{.Low}} to {{.High}}</td>
+      <td class="num">{{.Kappa}}</td>
+    </tr>
+    {{end}}
+    </tbody>
+  </table>
+</section>
+
+<section class="prose" aria-labelledby="kappa-heading">
+  <h2 id="kappa-heading">Agreement and kappa are different numbers</h2>
+  <p>Agreement counts matching verdicts. Kappa asks how much of that agreement is better than chance. If almost every conversation passes a question, two raters agree most of the time without even reading, and kappa takes that out. It runs from 0, no better than chance, to 1, the same verdict every time.{{if .MeanKappa}} Across the questions, the mean is {{.MeanKappa}}.{{end}}</p>
+  <p>{{.ThrownOut}}{{if .NotScored}} {{.NotScored}} conversations with a reference had no scored judgement and were left out.{{end}}</p>
+</section>
+
+<section aria-labelledby="differ-heading">
+  <h2 id="differ-heading">Where they differ</h2>
+  {{if .Disagreements}}
+  <p class="hint">A disagreement is a reason to read the conversation. It can be the judge's mistake, the reference's, or a question that needs sharper wording.</p>
+  <ul class="differences">
+    {{range .Disagreements}}
+    <li>
+      <p class="what">{{.Criterion}} in <a href="/conversations/{{.ID}}">{{.Heading}}</a>: the reference says {{.Reference}}, the judge says {{.Judge}}.</p>
+      <p class="note">{{.Rationale}}</p>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p>Nowhere: every verdict that was compared is the same.</p>
+  {{end}}
+</section>
+{{end}}
+{{end}}
