@@ -1,0 +1,103 @@
+# RFC 0001: LLM judge for support conversation quality
+
+- Status: accepted for the prototype in this repository
+- Scope: scoring chat and transcribed phone conversations against a quality rubric
+
+## Problem
+
+Support leads review a small sample of conversations by hand. They want every conversation scored against the same rubric, with feedback specific enough for an agent to act on, and trends per criterion over time. An LLM can do the reading. The hard part is trusting the scores: a judge that sometimes invents evidence, drifts when the prompt changes, or turns an error into a zero gives numbers that look precise and mean little.
+
+## Goals
+
+1. Score each conversation per criterion as pass, fail or not applicable, with a rationale and a verbatim quote as evidence.
+2. Never turn a failure into a score. Every way a judgement can fail has a name and is counted.
+3. Make rubric and prompt changes explicit and traceable, so scores from different versions are never mixed by accident.
+4. Measure agreement with a human before trusting the judge, and keep that measurement repeatable.
+5. Run many conversations concurrently within provider limits, and stop cleanly.
+
+Out of scope for now: live ingestion from the support platform, per-agent dashboards, multiple human labelers, and automated prompt tuning.
+
+## Design
+
+### Rubric as versioned code
+
+The rubric (`internal/rubric/v1.go`) is Go code, reviewed like any other change. Each criterion states its question, when it passes, when it fails, when it is not applicable (or that it always applies), and whose words may serve as evidence. The refund policy the agents follow is part of the rubric, because the `refund_policy` criterion cannot be judged without it.
+
+Every rubric has a content fingerprint, and a test pins it. Editing v1 fails CI, so a change has to become v2. The prompt instructions are pinned the same way (`judge.PromptID`). Each evaluation stores the rubric id, prompt id and judge model, so old and new scores never mix in one report.
+
+Alternative considered: the rubric in a database, editable by support leads. That gives faster iteration, but scores could change meaning without review, and nothing ties a stored score to the text it was judged against. That fits a later stage, once there is a review workflow in place.
+
+### One structured call per conversation
+
+The judge sends one request per conversation. The system prompt holds the instructions, rubric and policy. It is identical across a run, so it is marked for prompt caching. The user message is the transcript with numbered turns. The response is constrained with structured outputs to a JSON schema generated from the rubric. Criteria are object keys, so the schema requires every criterion exactly once, and criteria that always apply do not offer `not_applicable`.
+
+Alternatives considered:
+
+- One call per criterion: each call is more focused, but it costs N times as much, and verdicts that depend on each other can contradict (for example a resolution that relies on a refund the policy forbids).
+- Tool use to return findings: no benefit over structured outputs for a single fixed answer shape.
+
+### Trust nothing the model returns
+
+Structured outputs reduce malformed answers, but the judge validates everything again in Go (`internal/judge/parse.go`). A provider without constrained decoding, a schema bug or a model regression all end up as a named failure, not a score:
+
+| Outcome | Meaning |
+|---|---|
+| `scored` | Valid answer. Findings are stored. |
+| `invalid_response` | Not JSON, missing or unknown criterion, invalid verdict, `not_applicable` where the rubric forbids it, empty rationale. |
+| `refused` | The model declined (`stop_reason: refusal`), with its category. |
+| `truncated` | Output limit reached before the answer was complete. |
+| `provider_error` | API error after retries, or the per-call timeout. |
+
+Only `scored` evaluations enter scores. The rest are counted on the dashboard and retried on the next run.
+
+Inside a scored answer, each finding is checked against the transcript. Every quote must appear verbatim in the turn it cites, have at least two words, and come from an allowed speaker (the agent, for criteria about the agent's conduct). Matching ignores whitespace runs and typographic quote characters, nothing else. A finding that fails is kept, marked `discarded` with a reason, and left out of pass rates. Discarding a single finding rather than the whole answer keeps the verified parts usable, and the discard rate per criterion becomes a quality signal of its own.
+
+### Pinned judge model, no silent fallback
+
+The judge model is configuration, but it is part of the evaluation key. Changing the model is a calibration event: re-run, re-measure agreement, then switch reports. For the same reason the service does not use server-side model fallback on refusals. A fallback would answer some conversations with a different model and mix the two in one score. A refusal is recorded as `refused` instead.
+
+### Concurrency, timeouts and shutdown
+
+`internal/pipeline` runs a fixed pool of workers fed by a channel. The pool size caps concurrent model calls. The SDK retries 429, 5xx and connection errors with backoff, and every judgement has its own `context` deadline, so one slow call cannot stall the run.
+
+On SIGINT or SIGTERM the dispatcher stops handing out work. In-flight calls get a grace period to finish and be saved. After the grace period they are cancelled. A cancelled call is not recorded as a failure, so the next run picks it up. Runs are idempotent: the key is conversation, rubric and model, writes are upserts, and conversations that already have a scored evaluation are skipped unless `-force` is set.
+
+### Interfaces at the seams
+
+The judge depends on a two-method `llm.Provider` interface, not on the SDK. Tests use a scripted fake that also records peak concurrency. An offline `stub` provider lets anyone run the whole pipeline without an API key, under its own model name so stub results never mix with real ones. Persistence is behind a `store.Store` interface with a MongoDB and an in-memory implementation. Both pass the same contract test, and CI runs it against a real MongoDB service container.
+
+### Storage
+
+MongoDB holds one document per evaluation, which suits the nested findings and evidence. Indexes cover the report query (rubric, model, conversation time), operational queries (outcome, evaluation time) and lookup by conversation. Aggregation happens in Go (`internal/insights`), which keeps it table-testable. At higher volume, the weekly per-criterion aggregation moves into a MongoDB aggregation pipeline behind the same interface.
+
+### Calibration before trust
+
+`support-qa label` is a blind labeling session: it shows the transcript and the rubric, never the judge's output or the dataset's design notes. Labels are stored as JSONL in the repository, tied to the rubric version. `support-qa calibrate` compares them with the stored evaluations and reports, per criterion:
+
+- raw agreement and Cohen's kappa, which corrects for chance agreement and matters here because some criteria are mostly `pass`;
+- a confusion matrix (human against judge);
+- discarded findings and conversations that were not scored, so coverage gaps are visible;
+- every disagreement with the judge's rationale and evidence, for review.
+
+A disagreement is a prompt for review, not automatically a judge error. Each one ends as a rubric clarification (v2), a prompt change, or a corrected label.
+
+## Rollout
+
+1. Calibrate v1 on a labeled sample (this repository: 40 synthetic conversations).
+2. Agree an agreement bar per criterion with support leads, for example kappa of at least 0.6. Criteria below the bar are shown as experimental, or not at all.
+3. Shadow mode: score production conversations, compare with existing manual reviews, show nothing to agents yet.
+4. Show criterion scores and coaching notes to team leads, then to agents.
+5. Recalibrate on every rubric version, prompt version or model change, and on a sample of fresh conversations each month to catch drift.
+
+## Risks
+
+- **Prompt injection from customer text.** The transcript is marked as data and the prompt says to ignore instructions inside it. The verbatim-evidence check limits the damage: a manipulated verdict still needs a real quote.
+- **Speech-to-text errors.** Phone transcripts contain misrecognised words. The prompt tells the judge not to penalise transcription noise. Channel is a reporting dimension, so a gap between chat and phone shows up.
+- **Personal data.** Real transcripts contain names, addresses and payment details. Production would redact them before the model call and set retention on the evaluations collection. This repository uses synthetic data only.
+- **Cost.** One call per conversation, with a cached system prompt. The effort level is configurable, and calibration shows whether a lower level keeps agreement.
+
+## Open questions
+
+- Should some criteria be weighted? `refund_policy` errors cost money, while tone is about reputation.
+- Should criteria that judges handle poorly become a human review queue instead of a score?
+- Would sampling several judgements per conversation and taking the majority improve agreement enough to justify the cost?

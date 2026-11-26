@@ -14,9 +14,11 @@ type ReportMeta struct {
 	RubricID   string
 	PromptID   string
 	JudgeModel string
-	Labeler    string
-	Dataset    string
-	Generated  time.Time
+	// Labeler names who produced the reference labels; Source says how.
+	Labeler   string
+	Source    string
+	Dataset   string
+	Generated time.Time
 }
 
 // Strength names a kappa value on the Landis & Koch scale, the convention
@@ -59,9 +61,12 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 	w := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
 
 	w("# Calibration report\n\n")
-	w("Agreement between the LLM judge and a human labeler on the same conversations.\n\n")
+	w("Agreement between the LLM judge and reference labels on the same conversations.\n\n")
 	w("| | |\n|---|---|\n")
-	w("| Rubric | `%s` |\n| Prompt | `%s` |\n| Judge model | `%s` |\n| Human labeler | %s |\n", meta.RubricID, meta.PromptID, meta.JudgeModel, meta.Labeler)
+	w("| Rubric | `%s` |\n| Prompt | `%s` |\n| Judge model | `%s` |\n| Reference labels | %s |\n", meta.RubricID, meta.PromptID, meta.JudgeModel, meta.Labeler)
+	if meta.Source != "" {
+		w("| Reference source | %s |\n", meta.Source)
+	}
 	if meta.Dataset != "" {
 		w("| Dataset | `%s` |\n", meta.Dataset)
 	}
@@ -82,7 +87,7 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 	for _, ca := range res.Criteria {
 		discarded += ca.Discarded
 	}
-	w("- Criterion verdicts discarded because the judge's quote was not verbatim: %d\n\n", discarded)
+	w("- Criterion verdicts discarded because the judge's evidence failed verification: %d\n\n", discarded)
 
 	w("## Agreement per criterion\n\n")
 	w("Cohen's kappa corrects raw agreement for the agreement expected by chance. ")
@@ -98,7 +103,7 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 		w("Conversation score (share of applicable criteria passed): mean absolute difference between human and judge is %.2f over %d conversations.\n\n", res.ScoreMAE, res.ScorePairs)
 	}
 
-	w("## Confusion matrices\n\nRows are the human verdict, columns the judge verdict.\n\n")
+	w("## Confusion matrices\n\nRows are the reference verdict, columns the judge verdict.\n\n")
 	for _, ca := range res.Criteria {
 		if ca.Confusion.N() == 0 {
 			continue
@@ -107,7 +112,7 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 		if c, ok := r.Criterion(ca.CriterionID); ok {
 			title = c.Title
 		}
-		w("### %s\n\n| human \\ judge | pass | fail | n/a |\n|---|---:|---:|---:|\n", title)
+		w("### %s\n\n| reference \\ judge | pass | fail | n/a |\n|---|---:|---:|---:|\n", title)
 		for i, v := range rubric.Verdicts {
 			row := ca.Confusion[i]
 			w("| %s | %d | %d | %d |\n", v, row[0], row[1], row[2])
@@ -128,12 +133,12 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 			current = d.CriterionID
 			w("### %s\n\n", current)
 		}
-		w("- conversation `%s`: human **%s**, judge **%s**. %s", d.ConversationID, d.Human, d.Judge, oneLine(d.Rationale))
+		w("- conversation `%s`: reference **%s**, judge **%s**. %s", d.ConversationID, d.Human, d.Judge, oneLine(d.Rationale))
 		for _, e := range d.Evidence {
 			w(" Evidence [%d]: \"%s\".", e.Turn, oneLine(e.Quote))
 		}
 		if d.HumanNote != "" {
-			w(" Labeler note: %s", oneLine(d.HumanNote))
+			w(" Reference note: %s", oneLine(d.HumanNote))
 		}
 		w("\n")
 	}

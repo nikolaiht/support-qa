@@ -217,7 +217,8 @@ func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
 	var jf judgeFlags
 	sf.register(fs)
 	jf.register(fs)
-	labelsPath := fs.String("labels", "", "human labels (required)")
+	labelsPath := fs.String("labels", "", "reference labels, from 'support-qa label' or the dataset design (required)")
+	source := fs.String("source", "", "how the reference labels were made, shown in the report")
 	data := fs.String("data", "data/conversations.jsonl", "dataset the labels refer to, named in the report")
 	out := fs.String("out", "", "write the Markdown report here (default stdout)")
 	minLabels := fs.Int("min-labels", 30, "refuse to report on fewer labeled conversations")
@@ -259,7 +260,7 @@ func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
 	res := calibration.Compare(rubric.Current, labels, evs)
 	md := calibration.Markdown(res, calibration.ReportMeta{
 		RubricID: rubric.Current.ID(), PromptID: judge.PromptID(), JudgeModel: jf.modelName(),
-		Labeler: labels[0].Labeler, Dataset: *data, Generated: time.Now(),
+		Labeler: labels[0].Labeler, Source: *source, Dataset: *data, Generated: time.Now(),
 	}, rubric.Current)
 	if *out == "" {
 		_, err = io.WriteString(os.Stdout, md)
