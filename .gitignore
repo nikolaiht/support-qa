@@ -1,0 +1,8 @@
+/bin/
+/support-qa
+.env
+.env.*
+!.env.example
+*.out
+coverage.*
+.DS_Store
