@@ -35,7 +35,33 @@ Design decisions and alternatives are in [RFC 0001](docs/rfc/0001-llm-judge-for-
 
 ## Calibration results
 
-RESULTS_PLACEHOLDER
+Judge: `claude-opus-5-5` at effort `medium`, rubric `v1-70670079917d`, prompt `p1-a58aa79631e1`. Full report: [reports/calibration-v1.md](reports/calibration-v1.md). Raw evaluations, including the model's answers: [reports/evaluations-v1.jsonl](reports/evaluations-v1.jsonl).
+
+| Criterion | Agreement with reference | Cohen's kappa |
+|---|---:|---:|
+| order_verification | 98% | 0.96 |
+| empathy | 100% | 1.00 |
+| refund_policy | 100% | 1.00 |
+| resolution | 98% | 0.92 |
+| tone | 92% | 0.76 |
+| **all criteria** | **97%** | **0.95** |
+
+- **Outcomes:** 40 of 40 conversations scored. No invalid responses, refusals or truncations.
+- **Evidence checks:** 1 of 200 verdicts was discarded. The judge quoted the agent's refund sentence correctly but cited turn 5, while the sentence is in turn 3. One customer "ok" was set aside as too short to prove anything, and the finding stood on its other quotes.
+- **Stability:** two full runs gave the same verdict on 199 of 200 criteria. The one that flipped (tone in `conv-015`) is also one of the disagreements below, which suggests that instability concentrates on borderline cases.
+- **Cost and latency:** USD 0.87 for 40 conversations, about 2 cents each. The rubric and policy are served from the prompt cache after the first call. Median latency was 8.6 s per conversation, and the whole run took 88 s with 4 workers.
+
+**What the disagreements say.** Every disagreement was read against the transcript. None is a judge failure in the sense of invented evidence. They point at the rubric:
+
+- *Tone* (`conv-005`, `conv-012`, `conv-015`). The judge failed agents who stayed polite but brushed off a reasonable objection ("I'm afraid that's the process", "otherwise the refund may be reversed"). The reference passed them on wording. The rubric does not say whether "dismissive" covers polite non-engagement. Rubric v2 should either make it explicit or split tone into *courteous wording* and *engages with the customer's objection*.
+- *Order verification* (`conv-021`). The reference treated opening an investigation as "no action on an order". The judge treated it as an action, preceded by a correct verification. v2 should define what counts as acting on an order.
+- *Resolution* (`conv-026`). The agent refused one item, and the judge found no concrete next step for it. The reference counted the explained refusal as resolved. v2 should state whether a clearly explained refusal closes a claim.
+
+The reference labels stay as designed, unchanged after the judge's output had been seen, so the measurement is not tuned to the judge.
+
+**Limits of this measurement.** The conversations were written, with LLM assistance, to show each behaviour clearly, and the judge belongs to the same model family. This agreement is therefore an upper bound and a regression baseline, not evidence of production accuracy. Real conversations are messier. Before scores are shown to anyone, the judge needs calibrating against human labels on real transcripts (`support-qa label`, then `make calibrate-human`). The rollout plan is in the RFC.
+
+**Insights from the scored data.** Refund policy is the weakest criterion (41% pass): agents exceed policy, demand photos the policy does not require, or state the wrong refund timeline. Empathy improved from October to November, from 40–60% to 75–83% weekly. That trend was deliberately built into the synthetic data, and the pipeline recovers it.
 
 ## Run it
 

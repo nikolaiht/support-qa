@@ -26,12 +26,20 @@
   tr:last-child td { border-bottom:0; }
   th { font-size:12px; color:var(--muted); font-weight:600; }
   td.num, th.num { text-align:right; }
-  td.note { white-space:normal; min-width:280px; }
+  a { color:var(--accent); }
+  .hint { color:var(--muted); font-size:13px; margin:-4px 0 12px; }
   .spark { width:160px; height:36px; display:block; }
   .spark path { fill:none; stroke:var(--accent); stroke-width:1.6; }
   .spark circle { fill:var(--accent); }
+  .spark line { stroke:var(--line); stroke-width:1; }
   .bad { color:var(--bad); }
-  .tag { display:inline-block; font-size:12px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); margin-right:4px; }
+  .tag { display:inline-block; font-size:12px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); margin:2px 4px 2px 0; }
+  .coach { list-style:none; margin:0; padding:0; background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  .coach li { padding:12px 16px; border-bottom:1px solid var(--line); }
+  .coach li:last-child { border-bottom:0; }
+  .coach .head { display:flex; flex-wrap:wrap; gap:4px 12px; align-items:baseline; font-variant-numeric:tabular-nums; }
+  .coach .head span { color:var(--muted); font-size:13px; }
+  .coach p { margin:6px 0 0; }
 </style>
 </head>
 <body>
@@ -47,6 +55,7 @@
   </div>
 
   <h2>Criteria</h2>
+  <p class="hint">Pass rate is pass ÷ (pass + fail). Not-applicable and discarded verdicts are left out. Trend: weekly pass rate, 0–100%, gaps where a criterion never applied.</p>
   <div class="wrap"><table>
     <tr><th>Criterion</th><th class="num">Pass rate</th><th class="num">Pass</th><th class="num">Fail</th><th class="num">N/A</th><th class="num">Discarded</th><th>Weekly trend</th></tr>
     {{range .Criteria}}{{$t := index $.Report.Criteria .ID}}
@@ -67,10 +76,13 @@
   </table></div>
 
   <h2>Worth a coaching conversation</h2>
-  <div class="wrap"><table>
-    <tr><th>Conversation</th><th>Date</th><th class="num">Score</th><th>Failed</th><th>Coaching note</th></tr>
-    {{range .Coaching}}<tr><td><code>{{.ConversationID}}</code></td><td>{{date .At}}</td><td class="num">{{printf "%.0f%%" (mul100 .Score)}}</td><td>{{range .Failed}}<span class="tag">{{.}}</span>{{end}}</td><td class="note">{{.Note}}</td></tr>{{end}}
-  </table></div>
+  <p class="hint">Lowest-scoring conversations, with the judge's note to the agent.</p>
+  <ul class="coach">
+    {{range .Coaching}}<li>
+      <div class="head"><code>{{.ConversationID}}</code><span>{{date .At}}</span><b>{{printf "%.0f%%" (mul100 .Score)}}</b><div>{{range .Failed}}<span class="tag">{{.}}</span>{{end}}</div></div>
+      <p>{{.Note}}</p>
+    </li>{{end}}
+  </ul>
 </main>
 </body>
 </html>

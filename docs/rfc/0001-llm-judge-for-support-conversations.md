@@ -50,7 +50,14 @@ Structured outputs reduce malformed answers, but the judge validates everything 
 
 Only `scored` evaluations enter scores. The rest are counted on the dashboard and retried on the next run.
 
-Inside a scored answer, each finding is checked against the transcript. Every quote must appear verbatim in the turn it cites, have at least two words, and come from an allowed speaker (the agent, for criteria about the agent's conduct). Matching ignores whitespace runs and typographic quote characters, nothing else. A finding that fails is kept, marked `discarded` with a reason, and left out of pass rates. Discarding a single finding rather than the whole answer keeps the verified parts usable, and the discard rate per criterion becomes a quality signal of its own.
+Inside a scored answer, each finding is checked against the transcript. There are two kinds of bad evidence, handled differently:
+
+- **Integrity failures discard the finding.** A quote that is not verbatim in the turn it cites, a turn that does not exist, or a quote from a speaker the criterion does not allow (the agent's words are required for criteria about the agent's conduct) means the rationale rests on something the conversation does not say. The finding is kept, marked `discarded` with a reason, and left out of pass rates.
+- **Weak quotes are set aside.** A verbatim quote of fewer than two words, such as a customer's "no", proves little on its own. It is moved to `ignored_evidence`, and the finding stands if at least one strong quote remains.
+
+Matching ignores runs of whitespace and typographic quote and dash characters, nothing else. Discarding a single finding rather than the whole answer keeps the verified parts usable, and the discard rate per criterion becomes a quality signal of its own. The first calibration run showed why the two kinds need different handling: a rule that discarded any finding with a one-word quote threw away two correct verdicts whose other quotes were sound.
+
+The model's raw answer is stored with every evaluation, so an `invalid_response` or a surprising verdict can be debugged from what the model actually returned.
 
 ### Pinned judge model, no silent fallback
 

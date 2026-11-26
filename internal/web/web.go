@@ -139,6 +139,8 @@ func sparkline(weeks []insights.Week, criterionID string) template.HTML {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, `<svg class="spark" viewBox="0 0 %.0f %.0f" role="img" aria-label="weekly pass rate">`, w, h)
+	// Faint lines at 100% and 0% give the trend a fixed scale.
+	fmt.Fprintf(&b, `<line x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/><line x1="0" y1="%.1f" x2="%.0f" y2="%.1f"/>`, pad, w, pad, h-pad, w, h-pad)
 	var path strings.Builder
 	pen := false
 	for i, wk := range weeks {
