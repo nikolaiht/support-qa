@@ -1,11 +1,12 @@
 package judge
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -14,22 +15,6 @@ import (
 	"github.com/nikolaiht/support-qa/internal/evaluation"
 	"github.com/nikolaiht/support-qa/internal/rubric"
 )
-
-type rawEvidence struct {
-	Turn  *int    `json:"turn"`
-	Quote *string `json:"quote"`
-}
-
-type rawFinding struct {
-	Verdict   *rubric.Verdict `json:"verdict"`
-	Rationale *string         `json:"rationale"`
-	Evidence  *[]rawEvidence  `json:"evidence"`
-}
-
-type rawResponse struct {
-	Criteria     map[string]rawFinding `json:"criteria"`
-	CoachingNote *string               `json:"coaching_note"`
-}
 
 // errInvalid wraps every schema violation, so callers can tell a bad answer
 // from other failures.
@@ -43,122 +28,169 @@ func invalid(format string, args ...any) error {
 // trusts the provider's constrained decoding: a provider without structured
 // outputs, a schema bug or a model regression all end here as a named
 // invalid response instead of a score.
+//
+// The answer is read one object at a time with object, which is strict where
+// decoding into structs is lenient: encoding/json keeps the last of two
+// equal keys and matches field names regardless of case, so it would accept
+// an answer that gives a criterion, or a verdict, twice.
 func parseResponse(text string, r rubric.Rubric) ([]evaluation.Finding, string, error) {
-	// encoding/json keeps the last of duplicate keys silently; a judge that
-	// answers a criterion twice has not answered it.
-	if err := rejectDuplicateKeys(text); err != nil {
+	top, err := object([]byte(text), "criteria", "coaching_note")
+	if err != nil {
 		return nil, "", invalid("%v", err)
 	}
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.DisallowUnknownFields()
-	var raw rawResponse
-	if err := dec.Decode(&raw); err != nil {
-		return nil, "", invalid("malformed json: %v", err)
+	rawCriteria, err := member[json.RawMessage](top, "criteria")
+	if err != nil {
+		return nil, "", invalid("%v", err)
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, "", invalid("trailing data after json object")
+	note, err := member[string](top, "coaching_note")
+	if err != nil {
+		return nil, "", invalid("%v", err)
 	}
-	if raw.Criteria == nil {
-		return nil, "", invalid("missing criteria")
-	}
-	if raw.CoachingNote == nil {
-		return nil, "", invalid("missing coaching_note")
+	// Criteria are keyed by id: any key is read here and checked against
+	// the rubric below.
+	criteria, err := object(rawCriteria)
+	if err != nil {
+		return nil, "", invalid("criteria: %v", err)
 	}
 
 	var unknown []string
-	for id := range raw.Criteria {
+	for id := range criteria {
 		if _, ok := r.Criterion(id); !ok {
 			unknown = append(unknown, id)
 		}
 	}
 	if len(unknown) > 0 {
-		sort.Strings(unknown)
+		slices.Sort(unknown)
 		return nil, "", invalid("unknown criteria: %s", strings.Join(unknown, ", "))
 	}
 
 	findings := make([]evaluation.Finding, 0, len(r.Criteria))
 	for _, c := range r.Criteria {
-		rf, ok := raw.Criteria[c.ID]
+		raw, ok := criteria[c.ID]
 		if !ok {
 			return nil, "", invalid("missing criterion %s", c.ID)
 		}
-		switch {
-		case rf.Verdict == nil:
-			return nil, "", invalid("%s: missing verdict", c.ID)
-		case !rf.Verdict.Valid():
-			return nil, "", invalid("%s: invalid verdict %q", c.ID, *rf.Verdict)
-		case *rf.Verdict == rubric.NotApplicable && !c.AllowsNotApplicable():
-			return nil, "", invalid("%s: not_applicable is not allowed", c.ID)
-		case rf.Rationale == nil || strings.TrimSpace(*rf.Rationale) == "":
-			return nil, "", invalid("%s: missing rationale", c.ID)
-		case rf.Evidence == nil:
-			return nil, "", invalid("%s: missing evidence", c.ID)
-		}
-		f := evaluation.Finding{
-			CriterionID: c.ID,
-			Verdict:     *rf.Verdict,
-			Rationale:   strings.TrimSpace(*rf.Rationale),
-			Evidence:    make([]evaluation.Evidence, 0, len(*rf.Evidence)),
-		}
-		for i, e := range *rf.Evidence {
-			if e.Turn == nil || e.Quote == nil {
-				return nil, "", invalid("%s: evidence %d needs turn and quote", c.ID, i)
-			}
-			f.Evidence = append(f.Evidence, evaluation.Evidence{Turn: *e.Turn, Quote: *e.Quote})
+		f, err := parseFinding(raw, c)
+		if err != nil {
+			return nil, "", invalid("%s: %v", c.ID, err)
 		}
 		findings = append(findings, f)
 	}
-	return findings, strings.TrimSpace(*raw.CoachingNote), nil
+	return findings, strings.TrimSpace(note), nil
 }
 
-// rejectDuplicateKeys walks the token stream and fails on any object that
-// repeats a key, at any depth.
-func rejectDuplicateKeys(text string) error {
-	dec := json.NewDecoder(strings.NewReader(text))
-	type frame struct {
-		object    bool
-		expectKey bool
-		keys      map[string]bool
+func parseFinding(raw json.RawMessage, c rubric.Criterion) (evaluation.Finding, error) {
+	fields, err := object(raw, "verdict", "rationale", "evidence")
+	if err != nil {
+		return evaluation.Finding{}, err
 	}
-	var stack []*frame
-	for {
-		tok, err := dec.Token()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+	verdict, err := member[rubric.Verdict](fields, "verdict")
+	switch {
+	case err != nil:
+		return evaluation.Finding{}, err
+	case !verdict.Valid():
+		return evaluation.Finding{}, fmt.Errorf("invalid verdict %q", verdict)
+	case verdict == rubric.NotApplicable && !c.AllowsNotApplicable():
+		return evaluation.Finding{}, errors.New("not_applicable is not allowed")
+	}
+	rationale, err := member[string](fields, "rationale")
+	if err != nil {
+		return evaluation.Finding{}, err
+	}
+	if rationale = strings.TrimSpace(rationale); rationale == "" {
+		return evaluation.Finding{}, errors.New("missing rationale")
+	}
+	items, err := member[[]json.RawMessage](fields, "evidence")
+	if err != nil {
+		return evaluation.Finding{}, err
+	}
+	f := evaluation.Finding{
+		CriterionID: c.ID,
+		Verdict:     verdict,
+		Rationale:   rationale,
+		Evidence:    make([]evaluation.Evidence, 0, len(items)),
+	}
+	for i, item := range items {
+		e, err := parseEvidence(item)
 		if err != nil {
-			return fmt.Errorf("malformed json: %w", err)
+			return evaluation.Finding{}, fmt.Errorf("evidence %d: %w", i, err)
 		}
-		var top *frame
-		if len(stack) > 0 {
-			top = stack[len(stack)-1]
-		}
-		if d, ok := tok.(json.Delim); ok {
-			switch d {
-			case '{', '[':
-				if top != nil && top.object {
-					top.expectKey = true // the container is this key's value
-				}
-				stack = append(stack, &frame{object: d == '{', expectKey: d == '{', keys: map[string]bool{}})
-			case '}', ']':
-				stack = stack[:len(stack)-1]
-			}
-			continue
-		}
-		if top == nil || !top.object {
-			continue
-		}
-		if top.expectKey {
-			key, _ := tok.(string)
-			if top.keys[key] {
-				return fmt.Errorf("duplicate key %q", key)
-			}
-			top.keys[key] = true
-			top.expectKey = false
-			continue
-		}
-		top.expectKey = true // a scalar value; the next token is a key
+		f.Evidence = append(f.Evidence, e)
 	}
+	return f, nil
+}
+
+func parseEvidence(raw json.RawMessage) (evaluation.Evidence, error) {
+	fields, err := object(raw, "turn", "quote")
+	if err != nil {
+		return evaluation.Evidence{}, err
+	}
+	turn, err := member[int](fields, "turn")
+	if err != nil {
+		return evaluation.Evidence{}, err
+	}
+	quote, err := member[string](fields, "quote")
+	if err != nil {
+		return evaluation.Evidence{}, err
+	}
+	return evaluation.Evidence{Turn: turn, Quote: quote}, nil
+}
+
+// object reads one JSON object into its members. A repeated key, a key
+// outside allowed (compared exactly, case included) and anything after the
+// closing brace are errors. Without allowed, any key is accepted.
+func object(raw []byte, allowed ...string) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	switch tok, err := dec.Token(); {
+	case err != nil:
+		return nil, fmt.Errorf("malformed json: %w", err)
+	case tok != json.Delim('{'):
+		return nil, errors.New("not a json object")
+	}
+	members := map[string]json.RawMessage{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, fmt.Errorf("malformed json: %w", err)
+		}
+		key, _ := tok.(string) // an object key is always a string
+		if _, repeated := members[key]; repeated {
+			return nil, fmt.Errorf("duplicate key %q", key)
+		}
+		if len(allowed) > 0 && !slices.Contains(allowed, key) {
+			return nil, fmt.Errorf("unknown field %q", key)
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, fmt.Errorf("malformed json: %w", err)
+		}
+		members[key] = value
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return nil, fmt.Errorf("malformed json: %w", err)
+	}
+	switch _, err := dec.Token(); {
+	case errors.Is(err, io.EOF):
+		return members, nil
+	case err != nil:
+		return nil, fmt.Errorf("malformed json: %w", err)
+	default:
+		return nil, errors.New("trailing data after json object")
+	}
+}
+
+// member decodes a required member of an object. JSON null counts as
+// missing.
+func member[T any](obj map[string]json.RawMessage, key string) (T, error) {
+	var v T
+	raw, ok := obj[key]
+	if !ok || string(raw) == "null" {
+		return v, fmt.Errorf("missing %s", key)
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return v, fmt.Errorf("%s: %w", key, err)
+	}
+	return v, nil
 }
 
 // minQuoteWords keeps evidence meaningful: a one-word quote such as "yes"

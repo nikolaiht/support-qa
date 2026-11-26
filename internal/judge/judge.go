@@ -119,7 +119,10 @@ func (j *Judge) Evaluate(ctx context.Context, c conversation.Conversation) (eval
 			return ev, err
 		}
 		ev.Outcome = evaluation.OutcomeProviderError
-		if errors.Is(err, context.DeadlineExceeded) {
+		// Only this call's own deadline is reported as its timeout. A
+		// provider can also give up earlier, for example when every HTTP
+		// attempt timed out, and then its error says so.
+		if callCtx.Err() != nil {
 			ev.OutcomeDetail = fmt.Sprintf("timeout after %s", j.opts.CallTimeout)
 		} else {
 			ev.OutcomeDetail = truncate(err.Error(), 500)

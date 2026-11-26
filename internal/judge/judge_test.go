@@ -73,6 +73,8 @@ func TestEvaluate(t *testing.T) {
 		// wantDiscarded maps criterion id to discard reason ("" = accepted).
 		wantDiscarded map[string]string
 		wantScore     float64
+		// check holds assertions that only one case needs.
+		check func(t *testing.T, got evaluation.Evaluation)
 	}{
 		{
 			name: "valid answer is scored",
@@ -156,6 +158,12 @@ func TestEvaluate(t *testing.T) {
 			},
 			wantOutcome:   evaluation.OutcomeScored,
 			wantDiscarded: map[string]string{"resolution": ""},
+			check: func(t *testing.T, got evaluation.Evaluation) {
+				f, _ := got.Finding("resolution")
+				if len(f.Evidence) != 1 || len(f.IgnoredEvidence) != 1 || f.IgnoredEvidence[0].Quote != "A-48213." {
+					t.Fatalf("evidence not split into strong and ignored: %+v", f)
+				}
+			},
 		},
 		{
 			name: "short quote that is not verbatim still discards",
@@ -318,6 +326,61 @@ func TestEvaluate(t *testing.T) {
 			},
 			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: `duplicate key "tone"`,
 		},
+		{
+			// encoding/json would read "Verdict" as the verdict field and
+			// keep the later of the two values.
+			name: "field repeated in another case",
+			resp: func(t *testing.T) (llm.Response, error) {
+				text := strings.Replace(answer(t, validFindings()), `"tone":{"verdict":"pass"`, `"tone":{"verdict":"pass","Verdict":"fail"`, 1)
+				return llm.Response{Text: text, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: `tone: unknown field "Verdict"`,
+		},
+		{
+			name: "field outside the schema",
+			resp: func(t *testing.T) (llm.Response, error) {
+				text := strings.Replace(answer(t, validFindings()), `"tone":{`, `"tone":{"confidence":0.9,`, 1)
+				return llm.Response{Text: text, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: `tone: unknown field "confidence"`,
+		},
+		{
+			name: "evidence turn repeated",
+			resp: func(t *testing.T) (llm.Response, error) {
+				text := strings.Replace(answer(t, validFindings()), `{"quote":"Thanks, I can see order","turn":3}`, `{"quote":"Thanks, I can see order","turn":3,"turn":1}`, 1)
+				return llm.Response{Text: text, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: `tone: evidence 0: duplicate key "turn"`,
+		},
+		{
+			name: "verdict of the wrong type",
+			resp: func(t *testing.T) (llm.Response, error) {
+				text := strings.Replace(answer(t, validFindings()), `"tone":{"verdict":"pass"`, `"tone":{"verdict":1`, 1)
+				return llm.Response{Text: text, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: "tone: verdict:",
+		},
+		{
+			name: "answer is not an object",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: `["criteria"]`, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: "not a json object",
+		},
+		{
+			// The provider gave up before this call's own deadline, for
+			// example because every HTTP attempt timed out.
+			name: "provider deadline is not reported as the call timeout",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{}, fmt.Errorf("claude api: %w", context.DeadlineExceeded)
+			},
+			wantOutcome: evaluation.OutcomeProviderError, wantDetail: "claude api: context deadline exceeded",
+			check: func(t *testing.T, got evaluation.Evaluation) {
+				if strings.Contains(got.OutcomeDetail, "timeout after") {
+					t.Fatalf("detail %q blames the call timeout, which had not expired", got.OutcomeDetail)
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -340,11 +403,8 @@ func TestEvaluate(t *testing.T) {
 			if tt.wantOutcome == evaluation.OutcomeInvalidResponse && got.RawResponse == "" {
 				t.Fatal("raw response not kept for an invalid answer")
 			}
-			if tt.name == "short verbatim quote next to a strong one is ignored, not fatal" {
-				f, _ := got.Finding("resolution")
-				if len(f.Evidence) != 1 || len(f.IgnoredEvidence) != 1 || f.IgnoredEvidence[0].Quote != "A-48213." {
-					t.Fatalf("evidence not split into strong and ignored: %+v", f)
-				}
+			if tt.check != nil {
+				tt.check(t, got)
 			}
 			if got.Outcome != evaluation.OutcomeScored {
 				if len(got.Findings) != 0 {
