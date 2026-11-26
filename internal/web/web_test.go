@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nikolaiht/support-qa/internal/evaluation"
+	"github.com/nikolaiht/support-qa/internal/insights"
 	"github.com/nikolaiht/support-qa/internal/rubric"
 	"github.com/nikolaiht/support-qa/internal/store"
 )
@@ -31,7 +33,7 @@ func TestHandler(t *testing.T) {
 			}
 			ev.CoachingNote = "Name the <customer's> problem."
 		}
-		if err := st.Save(context.Background(), ev); err != nil {
+		if _, err := st.Save(context.Background(), ev); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,5 +71,47 @@ func TestHandler(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type failingLister struct{}
+
+func (failingLister) List(context.Context, store.Filter) ([]evaluation.Evaluation, error) {
+	return nil, errors.New("connection reset by peer")
+}
+
+func TestStoreFailureIsAServerError(t *testing.T) {
+	var logs strings.Builder
+	h := (&Server{Store: failingLister{}, Rubric: rubric.V1, Logger: slog.New(slog.NewTextHandler(&logs, nil))}).Handler()
+	for _, path := range []string{"/", "/api/insights"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil))
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET %s: status %d, want 500", path, rec.Code)
+		}
+		// The cause is logged, not shown to the visitor.
+		if strings.Contains(rec.Body.String(), "connection reset") {
+			t.Fatalf("GET %s leaks the store error: %s", path, rec.Body.String())
+		}
+	}
+	if !strings.Contains(logs.String(), "connection reset by peer") {
+		t.Fatalf("store error was not logged: %s", logs.String())
+	}
+}
+
+func TestSparklineLeavesGapsWhereNothingApplied(t *testing.T) {
+	week := func(pass, fail int) insights.Week {
+		return insights.Week{Criteria: map[string]insights.Tally{"empathy": {Pass: pass, Fail: fail}}}
+	}
+	// Week 2 has no applicable verdict: two line segments, three points.
+	svg := string(sparkline([]insights.Week{week(1, 1), week(0, 0), week(3, 1), week(1, 0)}, "empathy"))
+	if got := strings.Count(svg, "<circle"); got != 3 {
+		t.Fatalf("%d points, want 3: %s", got, svg)
+	}
+	if got := strings.Count(svg, " M") + strings.Count(svg, `d="M`); got != 2 {
+		t.Fatalf("%d line segments, want 2 (a gap, not a fake zero): %s", got, svg)
+	}
+	if sparkline(nil, "empathy") != "" {
+		t.Fatal("no weeks should render nothing")
 	}
 }

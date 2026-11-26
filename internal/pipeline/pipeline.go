@@ -25,10 +25,10 @@ type Evaluator interface {
 	Identity() evaluation.Judge
 }
 
-// Store is what the pipeline needs from persistence.
+// Store is what the pipeline needs from persistence. Save reports false
+// when it kept a stored scored evaluation instead of an unscored result.
 type Store interface {
-	Save(ctx context.Context, ev evaluation.Evaluation) error
-	Get(ctx context.Context, id string) (evaluation.Evaluation, bool, error)
+	Save(ctx context.Context, ev evaluation.Evaluation) (saved bool, err error)
 	List(ctx context.Context, f store.Filter) ([]evaluation.Evaluation, error)
 }
 
@@ -43,7 +43,8 @@ type Config struct {
 	// result that came back during shutdown is still stored.
 	SaveTimeout time.Duration
 	// Force re-judges conversations that already have a scored evaluation.
-	// A scored evaluation is never replaced by an unscored one.
+	// The store never replaces a scored evaluation with an unscored one, so
+	// a forced run during an outage keeps what was there.
 	Force  bool
 	Logger *slog.Logger
 }
@@ -56,8 +57,8 @@ type Summary struct {
 	Skipped   int
 	ByOutcome map[evaluation.Outcome]int
 	Saved     int
-	// KeptPrevious counts unscored results that were not saved because a
-	// scored evaluation from an earlier run already existed (with Force).
+	// KeptPrevious counts unscored results that were not saved because the
+	// store already held a scored evaluation of the same conversation.
 	KeptPrevious int
 	SaveErrors   int
 	Interrupted  int
@@ -99,8 +100,8 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 	sum.Skipped = len(convs) - len(todo)
 
 	// dispatchCtx stops new work: on shutdown, or on a permanent error.
-	dispatchCtx, stopDispatch := context.WithCancelCause(ctx)
-	defer stopDispatch(nil)
+	dispatchCtx, stopDispatch := context.WithCancel(ctx)
+	defer stopDispatch()
 
 	// workCtx outlives ctx by the grace period, so in-flight calls can
 	// finish after a shutdown signal. It ignores stopDispatch: a permanent
@@ -146,17 +147,7 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 	for range cfg.Concurrency {
 		wg.Go(func() {
 			for c := range jobs {
-				if dispatchCtx.Err() != nil {
-					results <- result{conv: c, err: context.Cause(dispatchCtx)}
-					continue
-				}
-				ev, err := e.Evaluate(workCtx, c)
-				if err != nil && !isCancel(err) {
-					// Stop new calls at once, before this worker or any
-					// other picks up the next conversation.
-					stopDispatch(err)
-				}
-				results <- result{conv: c, ev: ev, err: err}
+				results <- work(dispatchCtx, workCtx, stopDispatch, e, c)
 			}
 		})
 	}
@@ -167,15 +158,16 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 
 	var permanent error
 	for r := range results {
-		if r.err != nil {
-			if !isCancel(r.err) && permanent == nil {
-				permanent = r.err
-				log.Error("permanent provider error, stopping the run", "conversation", r.conv.ID, "err", r.err)
-			}
-			continue
+		switch {
+		case r.err == nil:
+			sum.ByOutcome[r.ev.Outcome]++
+			save(ctx, cfg, st, r.ev, &sum)
+		case errors.Is(r.err, errNotStarted) || isCancel(r.err):
+			// Left for the next run.
+		case permanent == nil:
+			permanent = r.err
+			log.Error("permanent provider error, stopping the run", "conversation", r.conv.ID, "err", r.err)
 		}
-		sum.ByOutcome[r.ev.Outcome]++
-		save(ctx, cfg, st, r.ev, &sum)
 	}
 
 	sum.Interrupted = len(todo) - sum.Saved - sum.KeptPrevious - sum.SaveErrors
@@ -191,13 +183,33 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 	return sum, nil
 }
 
+// errNotStarted marks a conversation that a worker received after dispatch
+// had stopped. It never carries the reason for the stop: the worker that hit
+// a permanent error reports it, with the conversation it happened on.
+var errNotStarted = errors.New("not started")
+
+// work judges one conversation. On a permanent error it stops dispatch
+// before it reports, so no other worker starts a call that would fail the
+// same way.
+func work(dispatchCtx, workCtx context.Context, stopDispatch context.CancelFunc, e Evaluator, c conversation.Conversation) result {
+	// The dispatcher's select picks randomly between ready cases, so work
+	// can still arrive just after the stop.
+	if dispatchCtx.Err() != nil {
+		return result{conv: c, err: errNotStarted}
+	}
+	ev, err := e.Evaluate(workCtx, c)
+	if err != nil && !isCancel(err) {
+		stopDispatch()
+	}
+	return result{conv: c, ev: ev, err: err}
+}
+
 func isCancel(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // save stores one result on its own deadline, detached from shutdown: the
-// model call has been paid for, so the result is kept. With Force, an
-// unscored result never replaces a scored one from an earlier run.
+// model call has been paid for, so the result is kept.
 func save(ctx context.Context, cfg Config, st Store, ev evaluation.Evaluation, sum *Summary) {
 	log := cfg.Logger
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.SaveTimeout)
@@ -215,28 +227,19 @@ func save(ctx context.Context, cfg Config, st Store, ev evaluation.Evaluation, s
 		attrs = append(attrs, "detail", ev.OutcomeDetail)
 	}
 
-	if ev.Outcome != evaluation.OutcomeScored && cfg.Force {
-		prev, ok, err := st.Get(saveCtx, ev.ID)
-		if err != nil {
-			sum.SaveErrors++
-			log.Error("check previous evaluation", append(attrs, "err", err)...)
-			return
-		}
-		if ok && prev.Outcome == evaluation.OutcomeScored {
-			sum.KeptPrevious++
-			log.Warn("judged without score; kept the previous scored evaluation", attrs...)
-			return
-		}
-	}
-	if err := st.Save(saveCtx, ev); err != nil {
+	saved, err := st.Save(saveCtx, ev)
+	switch {
+	case err != nil:
 		sum.SaveErrors++
 		log.Error("save evaluation", append(attrs, "err", err)...)
-		return
-	}
-	sum.Saved++
-	if ev.Outcome == evaluation.OutcomeScored {
+	case !saved:
+		sum.KeptPrevious++
+		log.Warn("judged without score; kept the stored scored evaluation", attrs...)
+	case ev.Outcome == evaluation.OutcomeScored:
+		sum.Saved++
 		log.Info("judged", attrs...)
-	} else {
+	default:
+		sum.Saved++
 		log.Warn("judged without score", attrs...)
 	}
 }

@@ -1,10 +1,11 @@
-// Package store persists evaluations. MongoStore is the service store;
-// MemoryStore backs tests and offline runs.
+// Package store persists evaluations. MongoStore is the service store.
+// MemoryStore backs tests, and serves a JSONL export without a database.
 package store
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/nikolaiht/support-qa/internal/evaluation"
@@ -19,13 +20,26 @@ type Filter struct {
 // ForJudge selects exactly one judge's evaluations.
 func ForJudge(j evaluation.Judge) Filter { return Filter{Judge: j} }
 
-// Store is the persistence contract shared by every implementation.
+// JudgeCount is one judge and the number of evaluations stored for it.
+type JudgeCount struct {
+	Judge       evaluation.Judge
+	Evaluations int
+}
+
+// Store is the persistence contract. Every implementation passes the same
+// contract test.
 type Store interface {
-	// Save inserts or replaces the evaluation with the same ID.
-	Save(ctx context.Context, ev evaluation.Evaluation) error
+	// Save inserts the evaluation, or replaces the one with the same ID.
+	// A scored evaluation is never replaced by an unscored one: the stored
+	// evaluation is kept and saved is false. The check and the write are one
+	// atomic step, so two concurrent runs cannot undo each other.
+	Save(ctx context.Context, ev evaluation.Evaluation) (saved bool, err error)
 	Get(ctx context.Context, id string) (evaluation.Evaluation, bool, error)
 	// List returns matching evaluations ordered by conversation time, then id.
 	List(ctx context.Context, f Filter) ([]evaluation.Evaluation, error)
+	// Judges returns the distinct judges among matching evaluations, ordered
+	// by rubric, prompt, model and settings.
+	Judges(ctx context.Context, f Filter) ([]JudgeCount, error)
 	Close(ctx context.Context) error
 }
 
@@ -41,14 +55,17 @@ func NewMemory() *MemoryStore {
 }
 
 // Save implements Store.
-func (m *MemoryStore) Save(ctx context.Context, ev evaluation.Evaluation) error {
+func (m *MemoryStore) Save(ctx context.Context, ev evaluation.Evaluation) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if prev, ok := m.byID[ev.ID]; ok && prev.Outcome == evaluation.OutcomeScored && ev.Outcome != evaluation.OutcomeScored {
+		return false, nil
+	}
 	m.byID[ev.ID] = normalizeTimes(ev)
-	return nil
+	return true, nil
 }
 
 // Get implements Store.
@@ -75,7 +92,30 @@ func (m *MemoryStore) List(ctx context.Context, f Filter) ([]evaluation.Evaluati
 			out = append(out, ev)
 		}
 	}
-	sortEvaluations(out)
+	slices.SortFunc(out, func(a, b evaluation.Evaluation) int {
+		return cmp.Or(a.ConversationAt.Compare(b.ConversationAt), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+
+// Judges implements Store.
+func (m *MemoryStore) Judges(ctx context.Context, f Filter) ([]JudgeCount, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	counts := map[evaluation.Judge]int{}
+	for _, ev := range m.byID {
+		if f.matches(ev) {
+			counts[ev.Judge]++
+		}
+	}
+	var out []JudgeCount
+	for j, n := range counts {
+		out = append(out, JudgeCount{Judge: j, Evaluations: n})
+	}
+	sortJudges(out)
 	return out, nil
 }
 
@@ -88,11 +128,13 @@ func (f Filter) matches(ev evaluation.Evaluation) bool {
 		eq(f.Judge.Model, ev.Model) && eq(f.Judge.Settings, ev.Settings)
 }
 
-func sortEvaluations(evs []evaluation.Evaluation) {
-	sort.Slice(evs, func(i, j int) bool {
-		if !evs[i].ConversationAt.Equal(evs[j].ConversationAt) {
-			return evs[i].ConversationAt.Before(evs[j].ConversationAt)
-		}
-		return evs[i].ID < evs[j].ID
+func sortJudges(js []JudgeCount) {
+	slices.SortFunc(js, func(a, b JudgeCount) int {
+		return cmp.Or(
+			cmp.Compare(a.Judge.RubricID, b.Judge.RubricID),
+			cmp.Compare(a.Judge.PromptID, b.Judge.PromptID),
+			cmp.Compare(a.Judge.Model, b.Judge.Model),
+			cmp.Compare(a.Judge.Settings, b.Judge.Settings),
+		)
 	})
 }

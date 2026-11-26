@@ -20,9 +20,10 @@ type MongoStore struct {
 	coll   *mongo.Collection
 }
 
-// OpenMongo connects, verifies the connection and ensures indexes.
+// OpenMongo connects, verifies the connection and ensures the index.
 func OpenMongo(ctx context.Context, uri, database string) (*MongoStore, error) {
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
+	// Five seconds is the default; a serverSelectionTimeoutMS in the URI wins.
+	client, err := mongo.Connect(options.Client().SetServerSelectionTimeout(5 * time.Second).ApplyURI(uri))
 	if err != nil {
 		return nil, fmt.Errorf("connect mongodb: %w", err)
 	}
@@ -38,30 +39,42 @@ func OpenMongo(ctx context.Context, uri, database string) (*MongoStore, error) {
 	return s, nil
 }
 
+// judgeKeys are the stored fields of evaluation.Judge, in index order.
+var judgeKeys = []string{"rubric_id", "prompt_id", "judge_model", "judge_settings"}
+
+// ensureIndexes creates the one index the code queries by: every read
+// selects a judge and sorts by conversation time, then id. Lookups by key
+// use the built-in _id index.
 func (s *MongoStore) ensureIndexes(ctx context.Context) error {
-	_, err := s.coll.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		// Reports and calibration read one judge's evaluations in time order.
-		{Keys: bson.D{
-			{Key: "rubric_id", Value: 1}, {Key: "prompt_id", Value: 1}, {Key: "judge_model", Value: 1},
-			{Key: "judge_settings", Value: 1}, {Key: "conversation_at", Value: 1},
-		}},
-		// Operational queries: how many invalid responses or refusals today.
-		{Keys: bson.D{{Key: "outcome", Value: 1}, {Key: "evaluated_at", Value: -1}}},
-		{Keys: bson.D{{Key: "conversation_id", Value: 1}}},
-	})
-	if err != nil {
-		return fmt.Errorf("create indexes: %w", err)
+	keys := bson.D{}
+	for _, k := range judgeKeys {
+		keys = append(keys, bson.E{Key: k, Value: 1})
+	}
+	keys = append(keys, bson.E{Key: "conversation_at", Value: 1}, bson.E{Key: "_id", Value: 1})
+	if _, err := s.coll.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: keys}); err != nil {
+		return fmt.Errorf("create index: %w", err)
 	}
 	return nil
 }
 
-// Save implements Store.
-func (s *MongoStore) Save(ctx context.Context, ev evaluation.Evaluation) error {
-	_, err := s.coll.ReplaceOne(ctx, bson.D{{Key: "_id", Value: ev.ID}}, ev, options.Replace().SetUpsert(true))
-	if err != nil {
-		return fmt.Errorf("save evaluation %s: %w", ev.ID, err)
+// Save implements Store. An unscored evaluation is written with a filter
+// that does not match a stored scored one. The upsert then tries to insert a
+// second document with the same _id, and MongoDB answers with a duplicate
+// key error: the scored evaluation was kept.
+func (s *MongoStore) Save(ctx context.Context, ev evaluation.Evaluation) (bool, error) {
+	filter := bson.D{{Key: "_id", Value: ev.ID}}
+	unscored := ev.Outcome != evaluation.OutcomeScored
+	if unscored {
+		filter = append(filter, bson.E{Key: "outcome", Value: bson.D{{Key: "$ne", Value: evaluation.OutcomeScored}}})
 	}
-	return nil
+	_, err := s.coll.ReplaceOne(ctx, filter, ev, options.Replace().SetUpsert(true))
+	if unscored && mongo.IsDuplicateKeyError(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("save evaluation %s: %w", ev.ID, err)
+	}
+	return true, nil
 }
 
 // Get implements Store.
@@ -79,16 +92,7 @@ func (s *MongoStore) Get(ctx context.Context, id string) (evaluation.Evaluation,
 
 // List implements Store.
 func (s *MongoStore) List(ctx context.Context, f Filter) ([]evaluation.Evaluation, error) {
-	filter := bson.D{}
-	for _, kv := range []struct{ key, value string }{
-		{"rubric_id", f.Judge.RubricID}, {"prompt_id", f.Judge.PromptID},
-		{"judge_model", f.Judge.Model}, {"judge_settings", f.Judge.Settings},
-	} {
-		if kv.value != "" {
-			filter = append(filter, bson.E{Key: kv.key, Value: kv.value})
-		}
-	}
-	cur, err := s.coll.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "conversation_at", Value: 1}, {Key: "_id", Value: 1}}))
+	cur, err := s.coll.Find(ctx, f.bson(), options.Find().SetSort(bson.D{{Key: "conversation_at", Value: 1}, {Key: "_id", Value: 1}}))
 	if err != nil {
 		return nil, fmt.Errorf("list evaluations: %w", err)
 	}
@@ -102,9 +106,51 @@ func (s *MongoStore) List(ctx context.Context, f Filter) ([]evaluation.Evaluatio
 	return out, nil
 }
 
+// Judges implements Store.
+func (s *MongoStore) Judges(ctx context.Context, f Filter) ([]JudgeCount, error) {
+	id := bson.D{}
+	for _, k := range judgeKeys {
+		id = append(id, bson.E{Key: k, Value: "$" + k})
+	}
+	cur, err := s.coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: f.bson()}},
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: id},
+			{Key: "evaluations", Value: bson.D{{Key: "$sum", Value: 1}}},
+		}}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list judges: %w", err)
+	}
+	var groups []struct {
+		Judge       evaluation.Judge `bson:"_id"`
+		Evaluations int              `bson:"evaluations"`
+	}
+	if err := cur.All(ctx, &groups); err != nil {
+		return nil, fmt.Errorf("decode judges: %w", err)
+	}
+	var out []JudgeCount
+	for _, g := range groups {
+		out = append(out, JudgeCount{Judge: g.Judge, Evaluations: g.Evaluations})
+	}
+	sortJudges(out)
+	return out, nil
+}
+
 // Close implements Store.
 func (s *MongoStore) Close(ctx context.Context) error {
 	return s.client.Disconnect(ctx)
+}
+
+// bson renders the filter as a query: one equality per non-empty field.
+func (f Filter) bson() bson.D {
+	query := bson.D{}
+	for i, v := range []string{f.Judge.RubricID, f.Judge.PromptID, f.Judge.Model, f.Judge.Settings} {
+		if v != "" {
+			query = append(query, bson.E{Key: judgeKeys[i], Value: v})
+		}
+	}
+	return query
 }
 
 // normalizeTimes gives every store the precision of a BSON date

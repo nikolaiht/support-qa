@@ -1,9 +1,12 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -71,46 +74,51 @@ func TestRun(t *testing.T) {
 		force       bool
 		wantCalls   int64
 		wantSkipped int
+		wantPeak    int64
 	}{
-		{name: "sequential", n: 5, concurrency: 1, wantCalls: 5},
-		{name: "bounded pool", n: 20, concurrency: 4, wantCalls: 20},
-		{name: "more workers than work", n: 2, concurrency: 8, wantCalls: 2},
-		{name: "resume skips scored", n: 10, concurrency: 3, preScored: 4, wantCalls: 6, wantSkipped: 4},
-		{name: "force re-judges", n: 10, concurrency: 3, preScored: 4, force: true, wantCalls: 10},
+		{name: "sequential", n: 5, concurrency: 1, wantCalls: 5, wantPeak: 1},
+		{name: "bounded pool", n: 20, concurrency: 4, wantCalls: 20, wantPeak: 4},
+		{name: "more workers than work", n: 2, concurrency: 8, wantCalls: 2, wantPeak: 2},
+		{name: "resume skips scored", n: 10, concurrency: 3, preScored: 4, wantCalls: 6, wantSkipped: 4, wantPeak: 3},
+		{name: "force re-judges", n: 10, concurrency: 3, preScored: 4, force: true, wantCalls: 10, wantPeak: 3},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			fake := scripted(5*time.Millisecond, false, nil)
-			j := judge.New(fake, rubric.V1, judge.Options{})
-			st := store.NewMemory()
-			cs := convs(tt.n)
-			for _, c := range cs[:tt.preScored] {
-				ev, _ := j.Evaluate(ctx, c)
-				if err := st.Save(ctx, ev); err != nil {
-					t.Fatal(err)
+			// In the bubble every worker is blocked in its call before the
+			// fake clock moves, so the peak is exact, not just bounded.
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				fake := scripted(5*time.Millisecond, false, nil)
+				j := judge.New(fake, rubric.V1, judge.Options{})
+				st := store.NewMemory()
+				cs := convs(tt.n)
+				for _, c := range cs[:tt.preScored] {
+					ev, _ := j.Evaluate(ctx, c)
+					if _, err := st.Save(ctx, ev); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			before := fake.Calls()
+				before := fake.Calls()
 
-			sum, err := Run(ctx, Config{Concurrency: tt.concurrency, Force: tt.force}, cs, j, st)
-			if err != nil {
-				t.Fatalf("Run: %v", err)
-			}
-			if calls := fake.Calls() - before; calls != tt.wantCalls {
-				t.Fatalf("calls = %d, want %d", calls, tt.wantCalls)
-			}
-			if peak := fake.PeakConcurrency(); peak > int64(tt.concurrency) {
-				t.Fatalf("peak concurrency %d exceeds limit %d", peak, tt.concurrency)
-			}
-			if sum.Skipped != tt.wantSkipped || sum.Saved != int(tt.wantCalls) || sum.Interrupted != 0 {
-				t.Fatalf("summary = %+v", sum)
-			}
-			checkAccounting(t, sum)
-			list, _ := st.List(ctx, store.ForJudge(j.Identity()))
-			if len(list) != tt.n {
-				t.Fatalf("stored %d evaluations, want %d", len(list), tt.n)
-			}
+				sum, err := Run(ctx, Config{Concurrency: tt.concurrency, Force: tt.force}, cs, j, st)
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if calls := fake.Calls() - before; calls != tt.wantCalls {
+					t.Fatalf("calls = %d, want %d", calls, tt.wantCalls)
+				}
+				if peak := fake.PeakConcurrency(); peak != tt.wantPeak {
+					t.Fatalf("peak concurrency = %d, want exactly %d", peak, tt.wantPeak)
+				}
+				if sum.Skipped != tt.wantSkipped || sum.Saved != int(tt.wantCalls) || sum.Interrupted != 0 {
+					t.Fatalf("summary = %+v", sum)
+				}
+				checkAccounting(t, sum)
+				list, _ := st.List(ctx, store.ForJudge(j.Identity()))
+				if len(list) != tt.n {
+					t.Fatalf("stored %d evaluations, want %d", len(list), tt.n)
+				}
+			})
 		})
 	}
 }
@@ -192,6 +200,50 @@ func TestRunStopsOnPermanentError(t *testing.T) {
 	checkAccounting(t, sum)
 }
 
+func TestWorkReceivedAfterTheStopIsNotReportedAsTheCause(t *testing.T) {
+	// A worker can still be handed a conversation after another worker hit
+	// a permanent error. It must report "not started": if it reported the
+	// error, the run would name a conversation that was never judged.
+	dispatchCtx, stopDispatch := context.WithCancel(context.Background())
+	stopDispatch()
+	fake := scripted(0, false, nil)
+
+	r := work(dispatchCtx, context.Background(), stopDispatch, judge.New(fake, rubric.V1, judge.Options{}), convs(1)[0])
+
+	if !errors.Is(r.err, errNotStarted) {
+		t.Fatalf("err = %v, want errNotStarted", r.err)
+	}
+	if fake.Calls() != 0 {
+		t.Fatalf("%d model calls for work received after the stop", fake.Calls())
+	}
+}
+
+func TestRunLogsThePermanentErrorOnceWithItsConversation(t *testing.T) {
+	fake := &llm.Fake{Respond: func(ctx context.Context, req llm.Request) (llm.Response, error) {
+		if strings.Contains(req.Prompt, "conversation zero") {
+			return llm.Response{}, fmt.Errorf("%w: claude api 401", llm.ErrPermanent)
+		}
+		return stub.Complete(ctx, req)
+	}}
+	cs := convs(40)
+	cs[0].Turns[0].Text = "conversation zero"
+	var logs bytes.Buffer
+	_, err := Run(context.Background(), Config{Concurrency: 8, Logger: slog.New(slog.NewTextHandler(&logs, nil))},
+		cs, judge.New(fake, rubric.V1, judge.Options{}), store.NewMemory())
+	if !errors.Is(err, llm.ErrPermanent) {
+		t.Fatalf("err = %v, want the permanent error", err)
+	}
+	var lines []string
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, "permanent provider error") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "conversation=c00") {
+		t.Fatalf("want one log line naming c00, got %q", lines)
+	}
+}
+
 func TestRunCancelledBeforeDispatchMakesNoCalls(t *testing.T) {
 	// Repeated because the bug this guards against (select picking a ready
 	// send over ctx.Done) only shows up some of the time.
@@ -250,8 +302,8 @@ func TestRunGracefulShutdown(t *testing.T) {
 
 type failingStore struct{ *store.MemoryStore }
 
-func (failingStore) Save(context.Context, evaluation.Evaluation) error {
-	return errors.New("disk full")
+func (failingStore) Save(context.Context, evaluation.Evaluation) (bool, error) {
+	return false, errors.New("disk full")
 }
 
 func TestRunReportsSaveErrors(t *testing.T) {
