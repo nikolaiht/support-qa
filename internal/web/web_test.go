@@ -16,12 +16,13 @@ import (
 )
 
 func TestHandler(t *testing.T) {
+	judgeID := evaluation.Judge{RubricID: rubric.V1.ID(), PromptID: "p1-x", Model: "m", Settings: "s"}
 	st := store.NewMemory()
 	at := time.Date(2026, 10, 6, 18, 0, 0, 0, time.UTC)
 	for i, o := range []evaluation.Outcome{evaluation.OutcomeScored, evaluation.OutcomeScored, evaluation.OutcomeInvalidResponse} {
 		ev := evaluation.Evaluation{
 			ID: string(rune('a' + i)), ConversationID: string(rune('a' + i)), Channel: "chat", Topic: "late_delivery",
-			ConversationAt: at.AddDate(0, 0, 7*i), RubricID: rubric.V1.ID(), JudgeModel: "m", Outcome: o,
+			ConversationAt: at.AddDate(0, 0, 7*i), Judge: judgeID, Outcome: o,
 		}
 		if o == evaluation.OutcomeScored {
 			ev.Findings = []evaluation.Finding{
@@ -34,7 +35,7 @@ func TestHandler(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	srv := httptest.NewServer((&Server{Store: st, Rubric: rubric.V1, JudgeModel: "m", Logger: slog.New(slog.DiscardHandler)}).Handler())
+	srv := httptest.NewServer((&Server{Store: st, Rubric: rubric.V1, Judge: judgeID, Logger: slog.New(slog.DiscardHandler)}).Handler())
 	defer srv.Close()
 
 	tests := []struct {

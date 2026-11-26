@@ -39,6 +39,9 @@ func (f *Fake) Model() string {
 	return f.ModelName
 }
 
+// Settings implements Provider.
+func (f *Fake) Settings() string { return "" }
+
 // Calls is the number of Complete calls so far.
 func (f *Fake) Calls() int64 { return f.calls.Load() }
 

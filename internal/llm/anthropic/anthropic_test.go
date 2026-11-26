@@ -94,11 +94,14 @@ func TestComplete(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			p := New(Config{
+			p, err := New(Config{
 				Effort:     "medium",
 				MaxRetries: 0,
 				Options:    []option.RequestOption{option.WithBaseURL(srv.URL), option.WithAPIKey("test-key")},
 			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			resp, err := p.Complete(context.Background(), llm.Request{
 				System:    "system prompt",
 				Prompt:    "transcript",
@@ -142,5 +145,28 @@ func TestComplete(t *testing.T) {
 				t.Fatalf("model = %v", got["model"])
 			}
 		})
+	}
+}
+
+func TestNewRejectsUnknownEffort(t *testing.T) {
+	tests := []struct {
+		effort       string
+		wantErr      bool
+		wantSettings string
+	}{
+		{"", false, "effort=default"},
+		{"medium", false, "effort=medium"},
+		{"max", false, "effort=max"},
+		{"extreme", true, ""},
+		{"Medium", true, ""},
+	}
+	for _, tt := range tests {
+		p, err := New(Config{Effort: tt.effort})
+		if (err != nil) != tt.wantErr {
+			t.Fatalf("New(effort=%q) err = %v, wantErr %v", tt.effort, err, tt.wantErr)
+		}
+		if err == nil && p.Settings() != tt.wantSettings {
+			t.Fatalf("Settings() = %q, want %q", p.Settings(), tt.wantSettings)
+		}
 	}
 }

@@ -52,6 +52,9 @@ type Provider interface {
 	Complete(ctx context.Context, req Request) (Response, error)
 	// Model names the model used, stored with every evaluation.
 	Model() string
+	// Settings describes provider parameters that change answers (such as
+	// effort), stored with every evaluation. Empty when there are none.
+	Settings() string
 }
 
 // ErrPermanent marks provider errors that retrying will not fix, such as an

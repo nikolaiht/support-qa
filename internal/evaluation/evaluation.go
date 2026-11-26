@@ -63,8 +63,24 @@ type Finding struct {
 // Counts returns true for findings that may enter scores.
 func (f Finding) Counts() bool { return f.Status == FindingAccepted }
 
-// Evaluation is the result of judging one conversation with one rubric
-// version and one judge model.
+// Judge identifies everything besides the conversation that determines a
+// verdict: the rubric, the prompt (instructions, rendering and response
+// schema), the model, and the model settings. Evaluations from different
+// judges are never mixed in a report.
+type Judge struct {
+	RubricID string `json:"rubric_id" bson:"rubric_id"`
+	PromptID string `json:"prompt_id" bson:"prompt_id"`
+	Model    string `json:"judge_model" bson:"judge_model"`
+	// Settings are the model parameters that change answers, e.g.
+	// "effort=medium max_tokens=16000".
+	Settings string `json:"judge_settings" bson:"judge_settings"`
+}
+
+func (j Judge) String() string {
+	return j.RubricID + "|" + j.PromptID + "|" + j.Model + "|" + j.Settings
+}
+
+// Evaluation is the result of judging one conversation with one judge.
 type Evaluation struct {
 	ID             string               `json:"id" bson:"_id"`
 	ConversationID string               `json:"conversation_id" bson:"conversation_id"`
@@ -72,9 +88,7 @@ type Evaluation struct {
 	Topic          string               `json:"topic" bson:"topic"`
 	ConversationAt time.Time            `json:"conversation_at" bson:"conversation_at"`
 
-	RubricID   string `json:"rubric_id" bson:"rubric_id"`
-	PromptID   string `json:"prompt_id" bson:"prompt_id"`
-	JudgeModel string `json:"judge_model" bson:"judge_model"`
+	Judge `bson:",inline"`
 
 	Outcome       Outcome   `json:"outcome" bson:"outcome"`
 	OutcomeDetail string    `json:"outcome_detail,omitempty" bson:"outcome_detail,omitempty"`
@@ -89,10 +103,9 @@ type Evaluation struct {
 	EvaluatedAt time.Time `json:"evaluated_at" bson:"evaluated_at"`
 }
 
-// Key is the idempotency key: one evaluation per conversation, rubric
-// version and judge model. Re-running with the same triple overwrites.
-func Key(conversationID, rubricID, judgeModel string) string {
-	return conversationID + "|" + rubricID + "|" + judgeModel
+// Key is the idempotency key: one evaluation per conversation and judge.
+func Key(conversationID string, j Judge) string {
+	return conversationID + "|" + j.String()
 }
 
 // Finding returns the finding for a criterion.

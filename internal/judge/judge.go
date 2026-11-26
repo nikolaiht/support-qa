@@ -37,6 +37,7 @@ type Judge struct {
 	opts     Options
 	system   string
 	schema   map[string]any
+	identity evaluation.Judge
 }
 
 // New builds a Judge. Zero options get sensible defaults.
@@ -50,24 +51,44 @@ func New(p llm.Provider, r rubric.Rubric, opts Options) *Judge {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	settings := fmt.Sprintf("max_tokens=%d", opts.MaxTokens)
+	if s := p.Settings(); s != "" {
+		settings = s + " " + settings
+	}
 	return &Judge{
 		provider: p,
 		rubric:   r,
 		opts:     opts,
 		system:   SystemPrompt(r),
 		schema:   ResponseSchema(r),
+		identity: evaluation.Judge{
+			RubricID: r.ID(),
+			PromptID: PromptID(r),
+			Model:    p.Model(),
+			Settings: settings,
+		},
 	}
+}
+
+// Identity is what this judge stores with every evaluation and what
+// reports filter on.
+func (j *Judge) Identity() evaluation.Judge {
+	return j.identity
 }
 
 // Key is the idempotency key this judge writes for a conversation.
 func (j *Judge) Key(conversationID string) string {
-	return evaluation.Key(conversationID, j.rubric.ID(), j.provider.Model())
+	return evaluation.Key(conversationID, j.identity)
 }
 
-// Evaluate judges one conversation. The returned error is non-nil only when
-// ctx itself was cancelled: the caller is shutting down and the
-// conversation should be retried later, not recorded as failed. Everything
-// else, including timeouts of this single call, is an Outcome.
+// Evaluate judges one conversation. It returns an error only when retrying
+// later is the right response and recording a failure would be wrong:
+//
+//   - ctx was cancelled (the caller is shutting down), or
+//   - the provider reported a permanent error (bad key, invalid request),
+//     which would fail every other conversation the same way.
+//
+// Everything else, including a timeout of this single call, is an Outcome.
 func (j *Judge) Evaluate(ctx context.Context, c conversation.Conversation) (evaluation.Evaluation, error) {
 	ev := evaluation.Evaluation{
 		ID:             j.Key(c.ID),
@@ -75,9 +96,7 @@ func (j *Judge) Evaluate(ctx context.Context, c conversation.Conversation) (eval
 		Channel:        c.Channel,
 		Topic:          c.Topic,
 		ConversationAt: c.StartedAt,
-		RubricID:       j.rubric.ID(),
-		PromptID:       PromptID(),
-		JudgeModel:     j.provider.Model(),
+		Judge:          j.identity,
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, j.opts.CallTimeout)
@@ -95,6 +114,9 @@ func (j *Judge) Evaluate(ctx context.Context, c conversation.Conversation) (eval
 	if err != nil {
 		if ctx.Err() != nil {
 			return ev, ctx.Err()
+		}
+		if errors.Is(err, llm.ErrPermanent) {
+			return ev, err
 		}
 		ev.Outcome = evaluation.OutcomeProviderError
 		if errors.Is(err, context.DeadlineExceeded) {

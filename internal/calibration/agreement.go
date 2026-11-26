@@ -154,7 +154,10 @@ func Compare(r rubric.Rubric, labels []Label, evs []evaluation.Evaluation) Resul
 				})
 			}
 		}
-		hs, hok := labelScore(l)
+		// Score both sides over the same criteria: those where the judge's
+		// finding counts. A discarded finding drops out of the judge's
+		// score, so it must drop out of the reference score too.
+		hs, hok := labelScore(l, ev)
 		js, jok := ev.Score()
 		if hok && jok {
 			absSum += math.Abs(hs - js)
@@ -175,9 +178,12 @@ func Compare(r rubric.Rubric, labels []Label, evs []evaluation.Evaluation) Resul
 	return res
 }
 
-func labelScore(l Label) (float64, bool) {
+func labelScore(l Label, ev evaluation.Evaluation) (float64, bool) {
 	var pass, total int
-	for _, v := range l.Verdicts {
+	for id, v := range l.Verdicts {
+		if f, ok := ev.Finding(id); !ok || !f.Counts() {
+			continue
+		}
 		switch v {
 		case rubric.Pass:
 			pass++
@@ -190,4 +196,23 @@ func labelScore(l Label) (float64, bool) {
 		return 0, false
 	}
 	return float64(pass) / float64(total), true
+}
+
+// MacroKappa is the mean of the per-criterion kappas that are defined. It is
+// the headline number: pooling all criteria into one matrix mixes their
+// different base rates (not_applicable is concentrated in a few criteria)
+// and inflates kappa.
+func (r Result) MacroKappa() (float64, int) {
+	var sum float64
+	n := 0
+	for _, ca := range r.Criteria {
+		if k, ok := ca.Confusion.Kappa(); ok {
+			sum += k
+			n++
+		}
+	}
+	if n == 0 {
+		return 0, 0
+	}
+	return sum / float64(n), n
 }

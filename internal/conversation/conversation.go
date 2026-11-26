@@ -65,6 +65,12 @@ func (c Conversation) Validate() error {
 		if strings.TrimSpace(t.Text) == "" {
 			return fmt.Errorf("%s: turn %d: empty text", c.ID, i)
 		}
+		// The prompt wraps the transcript in <transcript> tags; a turn
+		// that contains them could close the block and pose as
+		// instructions.
+		if strings.Contains(strings.ToLower(t.Text), "transcript>") {
+			return fmt.Errorf("%s: turn %d: contains a transcript tag", c.ID, i)
+		}
 	}
 	return nil
 }
@@ -74,10 +80,14 @@ func (c Conversation) Validate() error {
 //
 //	[0] CUSTOMER: my order is late
 //	[1] AGENT: I'm sorry ...
+//
+// Each turn is rendered on one line, with whitespace runs (newlines
+// included) collapsed, so a turn cannot forge a line that looks like
+// another speaker's turn.
 func (c Conversation) Transcript() string {
 	var b strings.Builder
 	for i, t := range c.Turns {
-		fmt.Fprintf(&b, "[%d] %s: %s\n", i, strings.ToUpper(string(t.Speaker)), t.Text)
+		fmt.Fprintf(&b, "[%d] %s: %s\n", i, strings.ToUpper(string(t.Speaker)), strings.Join(strings.Fields(t.Text), " "))
 	}
 	return b.String()
 }

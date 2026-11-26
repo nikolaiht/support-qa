@@ -40,8 +40,11 @@ func OpenMongo(ctx context.Context, uri, database string) (*MongoStore, error) {
 
 func (s *MongoStore) ensureIndexes(ctx context.Context) error {
 	_, err := s.coll.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		// Reports and calibration read one rubric/model pair in time order.
-		{Keys: bson.D{{Key: "rubric_id", Value: 1}, {Key: "judge_model", Value: 1}, {Key: "conversation_at", Value: 1}}},
+		// Reports and calibration read one judge's evaluations in time order.
+		{Keys: bson.D{
+			{Key: "rubric_id", Value: 1}, {Key: "prompt_id", Value: 1}, {Key: "judge_model", Value: 1},
+			{Key: "judge_settings", Value: 1}, {Key: "conversation_at", Value: 1},
+		}},
 		// Operational queries: how many invalid responses or refusals today.
 		{Keys: bson.D{{Key: "outcome", Value: 1}, {Key: "evaluated_at", Value: -1}}},
 		{Keys: bson.D{{Key: "conversation_id", Value: 1}}},
@@ -77,11 +80,13 @@ func (s *MongoStore) Get(ctx context.Context, id string) (evaluation.Evaluation,
 // List implements Store.
 func (s *MongoStore) List(ctx context.Context, f Filter) ([]evaluation.Evaluation, error) {
 	filter := bson.D{}
-	if f.RubricID != "" {
-		filter = append(filter, bson.E{Key: "rubric_id", Value: f.RubricID})
-	}
-	if f.JudgeModel != "" {
-		filter = append(filter, bson.E{Key: "judge_model", Value: f.JudgeModel})
+	for _, kv := range []struct{ key, value string }{
+		{"rubric_id", f.Judge.RubricID}, {"prompt_id", f.Judge.PromptID},
+		{"judge_model", f.Judge.Model}, {"judge_settings", f.Judge.Settings},
+	} {
+		if kv.value != "" {
+			filter = append(filter, bson.E{Key: kv.key, Value: kv.value})
+		}
 	}
 	cur, err := s.coll.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "conversation_at", Value: 1}, {Key: "_id", Value: 1}}))
 	if err != nil {
@@ -102,10 +107,10 @@ func (s *MongoStore) Close(ctx context.Context) error {
 	return s.client.Disconnect(ctx)
 }
 
-// normalizeTimes returns BSON dates (millisecond precision, local zone on
-// decode) as UTC, so round-trips compare equal to what was saved.
+// normalizeTimes gives every store the precision of a BSON date
+// (milliseconds, UTC), so both implementations return the same values.
 func normalizeTimes(ev evaluation.Evaluation) evaluation.Evaluation {
-	ev.ConversationAt = ev.ConversationAt.UTC()
-	ev.EvaluatedAt = ev.EvaluatedAt.UTC()
+	ev.ConversationAt = ev.ConversationAt.Truncate(time.Millisecond).UTC()
+	ev.EvaluatedAt = ev.EvaluatedAt.Truncate(time.Millisecond).UTC()
 	return ev
 }

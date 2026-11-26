@@ -1,11 +1,13 @@
 // Package pipeline runs a judge over many conversations with a bounded
 // worker pool, stores every result, and shuts down cleanly: on cancellation
-// it stops handing out work, gives in-flight calls a grace period to finish
-// and be saved, and reports what was left for the next run.
+// it stops handing out work, gives in-flight calls a grace period to finish,
+// saves every result that came back, and reports what was left for the next
+// run.
 package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -13,18 +15,21 @@ import (
 
 	"github.com/nikolaiht/support-qa/internal/conversation"
 	"github.com/nikolaiht/support-qa/internal/evaluation"
+	"github.com/nikolaiht/support-qa/internal/store"
 )
 
-// Evaluator judges one conversation. See judge.Judge.
+// Evaluator judges one conversation. See judge.Judge for the error contract:
+// an error means "retry later", never "record a failure".
 type Evaluator interface {
 	Evaluate(ctx context.Context, c conversation.Conversation) (evaluation.Evaluation, error)
-	Key(conversationID string) string
+	Identity() evaluation.Judge
 }
 
 // Store is what the pipeline needs from persistence.
 type Store interface {
 	Save(ctx context.Context, ev evaluation.Evaluation) error
 	Get(ctx context.Context, id string) (evaluation.Evaluation, bool, error)
+	List(ctx context.Context, f store.Filter) ([]evaluation.Evaluation, error)
 }
 
 // Config tunes a run.
@@ -34,28 +39,29 @@ type Config struct {
 	// ShutdownGrace is how long in-flight calls may continue after the run
 	// is cancelled.
 	ShutdownGrace time.Duration
+	// SaveTimeout bounds each write. Saves run on their own deadline, so a
+	// result that came back during shutdown is still stored.
+	SaveTimeout time.Duration
 	// Force re-judges conversations that already have a scored evaluation.
+	// A scored evaluation is never replaced by an unscored one.
 	Force  bool
 	Logger *slog.Logger
 }
 
-// Summary describes a finished or interrupted run.
+// Summary describes a finished or interrupted run. Every conversation is
+// accounted for: Total = Skipped + Saved + KeptPrevious + SaveErrors +
+// Interrupted.
 type Summary struct {
-	Total       int
-	Skipped     int
-	ByOutcome   map[evaluation.Outcome]int
-	SaveErrors  int
-	Interrupted int
-	Duration    time.Duration
-}
-
-// Done is the number of conversations judged and saved in this run.
-func (s Summary) Done() int {
-	n := 0
-	for _, v := range s.ByOutcome {
-		n += v
-	}
-	return n - s.SaveErrors
+	Total     int
+	Skipped   int
+	ByOutcome map[evaluation.Outcome]int
+	Saved     int
+	// KeptPrevious counts unscored results that were not saved because a
+	// scored evaluation from an earlier run already existed (with Force).
+	KeptPrevious int
+	SaveErrors   int
+	Interrupted  int
+	Duration     time.Duration
 }
 
 type result struct {
@@ -64,12 +70,15 @@ type result struct {
 	err  error
 }
 
-// Run judges convs. It returns ctx.Err() if the run was interrupted; the
-// summary is valid either way. Already scored conversations are skipped
-// unless cfg.Force is set, so an interrupted run resumes where it stopped.
+// Run judges convs. It returns ctx.Err() if the run was interrupted, or the
+// first permanent provider error, which stops the run because every other
+// call would fail the same way. The summary is valid either way.
 func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e Evaluator, st Store) (Summary, error) {
 	if cfg.Concurrency < 1 {
 		cfg.Concurrency = 1
+	}
+	if cfg.SaveTimeout <= 0 {
+		cfg.SaveTimeout = 10 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
@@ -78,14 +87,24 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 	start := time.Now()
 	sum := Summary{Total: len(convs), ByOutcome: map[evaluation.Outcome]int{}}
 
+	if err := ctx.Err(); err != nil {
+		sum.Interrupted = len(convs)
+		return sum, err
+	}
 	todo, err := pending(ctx, cfg, convs, e, st)
 	if err != nil {
+		sum.Interrupted = len(convs)
 		return sum, err
 	}
 	sum.Skipped = len(convs) - len(todo)
 
+	// dispatchCtx stops new work: on shutdown, or on a permanent error.
+	dispatchCtx, stopDispatch := context.WithCancelCause(ctx)
+	defer stopDispatch(nil)
+
 	// workCtx outlives ctx by the grace period, so in-flight calls can
-	// finish and be saved after a shutdown signal.
+	// finish after a shutdown signal. It ignores stopDispatch: a permanent
+	// error stops new calls but lets the ones in flight complete.
 	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelWork()
 	runDone := make(chan struct{})
@@ -109,9 +128,15 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 	go func() {
 		defer close(jobs)
 		for _, c := range todo {
+			// Check first: select picks randomly between ready cases, so a
+			// waiting worker could otherwise still receive work after
+			// cancellation.
+			if dispatchCtx.Err() != nil {
+				return
+			}
 			select {
 			case jobs <- c:
-			case <-ctx.Done():
+			case <-dispatchCtx.Done():
 				return
 			}
 		}
@@ -121,7 +146,16 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 	for range cfg.Concurrency {
 		wg.Go(func() {
 			for c := range jobs {
+				if dispatchCtx.Err() != nil {
+					results <- result{conv: c, err: context.Cause(dispatchCtx)}
+					continue
+				}
 				ev, err := e.Evaluate(workCtx, c)
+				if err != nil && !isCancel(err) {
+					// Stop new calls at once, before this worker or any
+					// other picks up the next conversation.
+					stopDispatch(err)
+				}
 				results <- result{conv: c, ev: ev, err: err}
 			}
 		})
@@ -131,64 +165,103 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 		close(results)
 	}()
 
-	processed := 0
+	var permanent error
 	for r := range results {
 		if r.err != nil {
-			log.Warn("judgement interrupted", "conversation", r.conv.ID, "err", r.err)
+			if !isCancel(r.err) && permanent == nil {
+				permanent = r.err
+				log.Error("permanent provider error, stopping the run", "conversation", r.conv.ID, "err", r.err)
+			}
 			continue
 		}
-		processed++
 		sum.ByOutcome[r.ev.Outcome]++
-		attrs := []any{
-			"conversation", r.conv.ID, "outcome", r.ev.Outcome,
-			"latency_ms", r.ev.LatencyMS,
-			"input_tokens", r.ev.Usage.InputTokens, "output_tokens", r.ev.Usage.OutputTokens,
-			"cache_read_tokens", r.ev.Usage.CacheReadTokens, "cache_write_tokens", r.ev.Usage.CacheWriteTokens,
-		}
-		if s, ok := r.ev.Score(); ok {
-			attrs = append(attrs, "score", fmt.Sprintf("%.2f", s))
-		}
-		if r.ev.OutcomeDetail != "" {
-			attrs = append(attrs, "detail", r.ev.OutcomeDetail)
-		}
-		if err := st.Save(workCtx, r.ev); err != nil {
-			sum.SaveErrors++
-			log.Error("save evaluation", append(attrs, "err", err)...)
-			continue
-		}
-		if r.ev.Outcome == evaluation.OutcomeScored {
-			log.Info("judged", attrs...)
-		} else {
-			log.Warn("judged without score", attrs...)
-		}
+		save(ctx, cfg, st, r.ev, &sum)
 	}
 
-	sum.Interrupted = len(todo) - processed
+	sum.Interrupted = len(todo) - sum.Saved - sum.KeptPrevious - sum.SaveErrors
 	sum.Duration = time.Since(start)
-	if ctx.Err() != nil {
+	switch {
+	case permanent != nil:
+		return sum, permanent
+	case ctx.Err() != nil:
 		return sum, ctx.Err()
-	}
-	if sum.SaveErrors > 0 {
+	case sum.SaveErrors > 0:
 		return sum, fmt.Errorf("%d evaluations could not be saved", sum.SaveErrors)
 	}
 	return sum, nil
 }
 
+func isCancel(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// save stores one result on its own deadline, detached from shutdown: the
+// model call has been paid for, so the result is kept. With Force, an
+// unscored result never replaces a scored one from an earlier run.
+func save(ctx context.Context, cfg Config, st Store, ev evaluation.Evaluation, sum *Summary) {
+	log := cfg.Logger
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.SaveTimeout)
+	defer cancel()
+
+	attrs := []any{
+		"conversation", ev.ConversationID, "outcome", ev.Outcome, "latency_ms", ev.LatencyMS,
+		"input_tokens", ev.Usage.InputTokens, "output_tokens", ev.Usage.OutputTokens,
+		"cache_read_tokens", ev.Usage.CacheReadTokens, "cache_write_tokens", ev.Usage.CacheWriteTokens,
+	}
+	if s, ok := ev.Score(); ok {
+		attrs = append(attrs, "score", fmt.Sprintf("%.2f", s))
+	}
+	if ev.OutcomeDetail != "" {
+		attrs = append(attrs, "detail", ev.OutcomeDetail)
+	}
+
+	if ev.Outcome != evaluation.OutcomeScored && cfg.Force {
+		prev, ok, err := st.Get(saveCtx, ev.ID)
+		if err != nil {
+			sum.SaveErrors++
+			log.Error("check previous evaluation", append(attrs, "err", err)...)
+			return
+		}
+		if ok && prev.Outcome == evaluation.OutcomeScored {
+			sum.KeptPrevious++
+			log.Warn("judged without score; kept the previous scored evaluation", attrs...)
+			return
+		}
+	}
+	if err := st.Save(saveCtx, ev); err != nil {
+		sum.SaveErrors++
+		log.Error("save evaluation", append(attrs, "err", err)...)
+		return
+	}
+	sum.Saved++
+	if ev.Outcome == evaluation.OutcomeScored {
+		log.Info("judged", attrs...)
+	} else {
+		log.Warn("judged without score", attrs...)
+	}
+}
+
+// pending drops conversations that already have a scored evaluation from
+// this judge, with one query. Failed outcomes are retried.
 func pending(ctx context.Context, cfg Config, convs []conversation.Conversation, e Evaluator, st Store) ([]conversation.Conversation, error) {
 	if cfg.Force {
 		return convs, nil
 	}
+	existing, err := st.List(ctx, store.ForJudge(e.Identity()))
+	if err != nil {
+		return nil, fmt.Errorf("list existing evaluations: %w", err)
+	}
+	scored := make(map[string]bool, len(existing))
+	for _, ev := range existing {
+		if ev.Outcome == evaluation.OutcomeScored {
+			scored[ev.ConversationID] = true
+		}
+	}
 	todo := make([]conversation.Conversation, 0, len(convs))
 	for _, c := range convs {
-		prev, ok, err := st.Get(ctx, e.Key(c.ID))
-		if err != nil {
-			return nil, fmt.Errorf("check existing evaluation for %s: %w", c.ID, err)
+		if !scored[c.ID] {
+			todo = append(todo, c)
 		}
-		// Only a scored result is final; failed outcomes are retried.
-		if ok && prev.Outcome == evaluation.OutcomeScored {
-			continue
-		}
-		todo = append(todo, c)
 	}
 	return todo, nil
 }

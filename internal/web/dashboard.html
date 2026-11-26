@@ -45,7 +45,7 @@
 <body>
 <main>
   <h1>Support conversation quality</h1>
-  <div class="meta">Rubric <code>{{.RubricID}}</code> · judge <code>{{.JudgeModel}}</code> · <a href="/api/insights">JSON</a></div>
+  <div class="meta">Rubric <code>{{.Judge.RubricID}}</code> · prompt <code>{{.Judge.PromptID}}</code> · judge <code>{{.Judge.Model}}</code> <code>{{.Judge.Settings}}</code> · <a href="/api/insights">JSON</a></div>
 
   <div class="cards">
     <div class="card"><b>{{.Evaluations}}</b><span>conversations judged</span></div>

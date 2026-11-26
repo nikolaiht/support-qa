@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +17,7 @@ import (
 
 	"github.com/nikolaiht/support-qa/internal/calibration"
 	"github.com/nikolaiht/support-qa/internal/conversation"
+	"github.com/nikolaiht/support-qa/internal/evaluation"
 	"github.com/nikolaiht/support-qa/internal/insights"
 	"github.com/nikolaiht/support-qa/internal/judge"
 	"github.com/nikolaiht/support-qa/internal/llm"
@@ -47,43 +47,64 @@ func (s *storeFlags) open(ctx context.Context) (store.Store, error) {
 	return store.OpenMongo(ctx, s.uri, s.db)
 }
 
-// judgeFlags select the model whose evaluations a command reads or writes.
+// judgeFlags identify the judge whose evaluations a command writes or
+// reads. Every setting that changes answers is part of the judge's identity,
+// so a report never mixes evaluations from different settings.
 type judgeFlags struct {
-	provider string
-	model    string
-	effort   string
+	provider       string
+	model          string
+	effort         string
+	maxTokens      int64
+	callTimeout    time.Duration
+	attemptTimeout time.Duration
 }
 
 func (j *judgeFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&j.provider, "provider", "claude", "claude, or stub for an offline run without an API key")
 	fs.StringVar(&j.model, "model", envOr("SUPPORT_QA_MODEL", anthropic.DefaultModel), "Claude model used as judge (env SUPPORT_QA_MODEL)")
-	fs.StringVar(&j.effort, "effort", "medium", "Claude effort: low, medium, high, xhigh or max")
+	fs.StringVar(&j.effort, "effort", "medium", "Claude effort: "+strings.Join(anthropic.Efforts, ", "))
+	fs.Int64Var(&j.maxTokens, "max-tokens", 16000, "response limit per judgement, thinking included")
+	fs.DurationVar(&j.callTimeout, "call-timeout", 3*time.Minute, "time limit for one judgement, retries included")
+	fs.DurationVar(&j.attemptTimeout, "attempt-timeout", 90*time.Second, "time limit for one HTTP attempt; must be shorter than -call-timeout so a stalled attempt is retried")
 }
 
-func (j *judgeFlags) modelName() string {
-	if j.provider == "stub" {
-		return judge.StubProvider{}.Model()
+// build returns the configured judge. It does not contact the provider, so
+// read-only commands use it to compute the judge identity without a key.
+func (j *judgeFlags) build() (*judge.Judge, error) {
+	if j.maxTokens <= 0 {
+		return nil, errors.New("-max-tokens must be positive")
 	}
-	return j.model
-}
-
-func (j *judgeFlags) newProvider(callTimeout time.Duration) (llm.Provider, error) {
+	var p llm.Provider
 	switch j.provider {
 	case "stub":
-		return judge.StubProvider{Rubric: rubric.Current}, nil
+		p = judge.StubProvider{Rubric: rubric.Current}
 	case "claude":
-		if os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
-			return nil, errors.New("ANTHROPIC_API_KEY is not set (use -provider stub to try the pipeline offline)")
+		if j.attemptTimeout <= 0 || j.attemptTimeout >= j.callTimeout {
+			return nil, fmt.Errorf("-attempt-timeout (%s) must be positive and shorter than -call-timeout (%s)", j.attemptTimeout, j.callTimeout)
 		}
-		return anthropic.New(anthropic.Config{
+		cp, err := anthropic.New(anthropic.Config{
 			Model:          j.model,
 			Effort:         j.effort,
 			MaxRetries:     4,
-			RequestTimeout: callTimeout,
-		}), nil
+			RequestTimeout: j.attemptTimeout,
+		})
+		if err != nil {
+			return nil, err
+		}
+		p = cp
 	default:
-		return nil, fmt.Errorf("unknown provider %q", j.provider)
+		return nil, fmt.Errorf("unknown provider %q (want claude or stub)", j.provider)
 	}
+	return judge.New(p, rubric.Current, judge.Options{CallTimeout: j.callTimeout, MaxTokens: j.maxTokens}), nil
+}
+
+// identity is the judge a read-only command reports on.
+func (j *judgeFlags) identity() (evaluation.Judge, error) {
+	jd, err := j.build()
+	if err != nil {
+		return evaluation.Judge{}, err
+	}
+	return jd.Identity(), nil
 }
 
 func readConversations(path string) ([]conversation.Conversation, error) {
@@ -107,7 +128,6 @@ func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
 	jf.register(fs)
 	data := fs.String("data", "data/conversations.jsonl", "conversations, one JSON object per line")
 	concurrency := fs.Int("concurrency", 4, "simultaneous model calls")
-	callTimeout := fs.Duration("call-timeout", 3*time.Minute, "time limit for one judgement")
 	grace := fs.Duration("grace", 30*time.Second, "time in-flight judgements may finish after Ctrl-C or SIGTERM")
 	force := fs.Bool("force", false, "re-judge conversations that already have a scored evaluation")
 	limit := fs.Int("limit", 0, "judge at most this many conversations (0 = all)")
@@ -122,9 +142,12 @@ func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
 	if *limit > 0 && *limit < len(convs) {
 		convs = convs[:*limit]
 	}
-	provider, err := jf.newProvider(*callTimeout)
+	j, err := jf.build()
 	if err != nil {
 		return err
+	}
+	if jf.provider == "claude" && os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
+		return errors.New("ANTHROPIC_API_KEY is not set: add it to .env (see .env.example), or use -provider stub to run offline")
 	}
 	st, err := sf.open(ctx)
 	if err != nil {
@@ -132,16 +155,18 @@ func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	defer closeStore(st, log)
 
-	j := judge.New(provider, rubric.Current, judge.Options{CallTimeout: *callTimeout})
-	log.Info("judging", "conversations", len(convs), "rubric", rubric.Current.ID(), "prompt", judge.PromptID(),
-		"model", provider.Model(), "concurrency", *concurrency)
+	id := j.Identity()
+	log.Info("judging", "conversations", len(convs), "rubric", id.RubricID, "prompt", id.PromptID,
+		"model", id.Model, "settings", id.Settings, "concurrency", *concurrency)
 	sum, err := pipeline.Run(ctx, pipeline.Config{
 		Concurrency: *concurrency, ShutdownGrace: *grace, Force: *force, Logger: log,
 	}, convs, j, st)
-	attrs := []any{"total", sum.Total, "skipped", sum.Skipped, "interrupted", sum.Interrupted,
-		"save_errors", sum.SaveErrors, "duration", sum.Duration.Round(time.Millisecond)}
-	for o, n := range sum.ByOutcome {
-		attrs = append(attrs, string(o), n)
+	attrs := []any{"total", sum.Total, "skipped", sum.Skipped, "saved", sum.Saved, "kept_previous", sum.KeptPrevious,
+		"interrupted", sum.Interrupted, "save_errors", sum.SaveErrors, "duration", sum.Duration.Round(time.Millisecond)}
+	for _, o := range evaluation.Outcomes {
+		if n := sum.ByOutcome[o]; n > 0 {
+			attrs = append(attrs, string(o), n)
+		}
 	}
 	log.Info("run finished", attrs...)
 	return err
@@ -248,18 +273,22 @@ func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
 		return fmt.Errorf("labels file has %d labelers; calibrate one labeler at a time", len(labelers))
 	}
 
+	id, err := jf.identity()
+	if err != nil {
+		return err
+	}
 	st, err := sf.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeStore(st, log)
-	evs, err := st.List(ctx, store.Filter{RubricID: rubric.Current.ID(), JudgeModel: jf.modelName()})
+	evs, err := st.List(ctx, store.ForJudge(id))
 	if err != nil {
 		return err
 	}
 	res := calibration.Compare(rubric.Current, labels, evs)
 	md := calibration.Markdown(res, calibration.ReportMeta{
-		RubricID: rubric.Current.ID(), PromptID: judge.PromptID(), JudgeModel: jf.modelName(),
+		Judge:   id,
 		Labeler: labels[0].Labeler, Source: *source, Dataset: *data, Generated: time.Now(),
 	}, rubric.Current)
 	if *out == "" {
@@ -288,12 +317,16 @@ func cmdReport(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	id, err := jf.identity()
+	if err != nil {
+		return err
+	}
 	st, err := sf.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeStore(st, log)
-	evs, err := st.List(ctx, store.Filter{RubricID: rubric.Current.ID(), JudgeModel: jf.modelName()})
+	evs, err := st.List(ctx, store.ForJudge(id))
 	if err != nil {
 		return err
 	}
@@ -303,7 +336,7 @@ func cmdReport(ctx context.Context, args []string, log *slog.Logger) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(rep)
 	}
-	printReport(os.Stdout, rep, jf.modelName())
+	printReport(os.Stdout, rep, id)
 	return nil
 }
 
@@ -315,11 +348,13 @@ func rate(t insights.Tally) string {
 	return fmt.Sprintf("%.0f%%", r*100)
 }
 
-func printReport(w io.Writer, rep insights.Report, model string) {
-	fmt.Fprintf(w, "Rubric %s, judge %s: %d evaluations\n", rep.Rubric.ID(), model, rep.Evaluations)
+func printReport(w io.Writer, rep insights.Report, id evaluation.Judge) {
+	fmt.Fprintf(w, "Rubric %s, prompt %s, judge %s (%s): %d evaluations\n", id.RubricID, id.PromptID, id.Model, id.Settings, rep.Evaluations)
 	var outcomes []string
-	for o, n := range rep.Outcomes {
-		outcomes = append(outcomes, fmt.Sprintf("%s %d", o, n))
+	for _, o := range evaluation.Outcomes {
+		if n := rep.Outcomes[o]; n > 0 {
+			outcomes = append(outcomes, fmt.Sprintf("%s %d", o, n))
+		}
 	}
 	fmt.Fprintf(w, "Outcomes: %s. Mean conversation score %.0f%%.\n\n", strings.Join(outcomes, ", "), rep.MeanScore*100)
 
@@ -365,6 +400,10 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	id, err := jf.identity()
+	if err != nil {
+		return err
+	}
 	st, err := sf.open(ctx)
 	if err != nil {
 		return err
@@ -373,15 +412,17 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           (&web.Server{Store: st, Rubric: rubric.Current, JudgeModel: jf.modelName(), Logger: log}).Handler(),
+		Handler:           (&web.Server{Store: st, Rubric: rubric.Current, Judge: id, Logger: log}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		// Request contexts deliberately do not derive from the signal
+		// context: Shutdown drains in-flight requests, which must not be
+		// cancelled the moment the signal arrives.
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("serving dashboard", "addr", *addr, "rubric", rubric.Current.ID(), "model", jf.modelName())
+		log.Info("serving dashboard", "addr", *addr, "rubric", id.RubricID, "prompt", id.PromptID, "model", id.Model, "settings", id.Settings)
 		errc <- srv.ListenAndServe()
 	}()
 	select {
@@ -411,30 +452,43 @@ func cmdExport(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	id, err := jf.identity()
+	if err != nil {
+		return err
+	}
 	st, err := sf.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeStore(st, log)
-	evs, err := st.List(ctx, store.Filter{RubricID: rubric.Current.ID(), JudgeModel: jf.modelName()})
+	evs, err := st.List(ctx, store.ForJudge(id))
 	if err != nil {
 		return err
 	}
-	var w io.Writer = os.Stdout
-	if *out != "" {
-		f, err := os.Create(*out)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		w = f
+	if *out == "" {
+		return writeEvaluations(os.Stdout, evs)
 	}
+	f, err := os.Create(*out)
+	if err != nil {
+		return err
+	}
+	if err := writeEvaluations(f, evs); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", *out, err)
+	}
+	log.Info("exported evaluations", "count", len(evs), "path", *out)
+	return nil
+}
+
+func writeEvaluations(w io.Writer, evs []evaluation.Evaluation) error {
 	enc := json.NewEncoder(w)
 	for _, ev := range evs {
 		if err := enc.Encode(ev); err != nil {
 			return err
 		}
 	}
-	log.Info("exported evaluations", "count", len(evs))
 	return nil
 }

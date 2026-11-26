@@ -11,9 +11,7 @@ import (
 
 // ReportMeta identifies what was calibrated.
 type ReportMeta struct {
-	RubricID   string
-	PromptID   string
-	JudgeModel string
+	Judge evaluation.Judge
 	// Labeler names who produced the reference labels; Source says how.
 	Labeler   string
 	Source    string
@@ -63,7 +61,8 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 	w("# Calibration report\n\n")
 	w("Agreement between the LLM judge and reference labels on the same conversations.\n\n")
 	w("| | |\n|---|---|\n")
-	w("| Rubric | `%s` |\n| Prompt | `%s` |\n| Judge model | `%s` |\n| Reference labels | %s |\n", meta.RubricID, meta.PromptID, meta.JudgeModel, meta.Labeler)
+	w("| Rubric | `%s` |\n| Prompt | `%s` |\n| Judge model | `%s` |\n| Judge settings | `%s` |\n| Reference labels | %s |\n",
+		meta.Judge.RubricID, meta.Judge.PromptID, meta.Judge.Model, meta.Judge.Settings, meta.Labeler)
 	if meta.Source != "" {
 		w("| Reference source | %s |\n", meta.Source)
 	}
@@ -98,7 +97,11 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 		w("| %s | %d | %s | %s | %d |\n", ca.CriterionID, ca.Confusion.N(), pct(a, ok), kappa(ca.Confusion), ca.Discarded)
 	}
 	a, ok := res.Overall.Agreement()
-	w("| **all criteria** | %d | %s | %s | %d |\n\n", res.Overall.N(), pct(a, ok), kappa(res.Overall), discarded)
+	w("| all criteria, pooled | %d | %s | %s | %d |\n\n", res.Overall.N(), pct(a, ok), kappa(res.Overall), discarded)
+	if mk, n := res.MacroKappa(); n > 0 {
+		w("**Mean kappa across criteria: %.2f (%s)**, over %d criteria with a defined kappa. ", mk, Strength(mk), n)
+		w("This is the headline figure. The pooled row mixes the criteria's different verdict distributions, which inflates its kappa.\n\n")
+	}
 	if res.ScorePairs > 0 {
 		w("Conversation score (share of applicable criteria passed): mean absolute difference between reference and judge is %.2f over %d conversations.\n\n", res.ScoreMAE, res.ScorePairs)
 	}

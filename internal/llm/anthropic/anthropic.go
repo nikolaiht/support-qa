@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,11 +46,17 @@ type Provider struct {
 	effort sdk.OutputConfigEffort
 }
 
+// Efforts lists the accepted effort values; empty means the model default.
+var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
+
 // New builds a provider. The API key is read from ANTHROPIC_API_KEY unless
-// an option overrides it.
-func New(cfg Config) *Provider {
+// an option overrides it. It is not contacted until the first call.
+func New(cfg Config) (*Provider, error) {
 	if cfg.Model == "" {
 		cfg.Model = DefaultModel
+	}
+	if cfg.Effort != "" && !slices.Contains(Efforts, cfg.Effort) {
+		return nil, fmt.Errorf("unknown effort %q (want one of %s)", cfg.Effort, strings.Join(Efforts, ", "))
 	}
 	opts := []option.RequestOption{option.WithMaxRetries(cfg.MaxRetries)}
 	if cfg.RequestTimeout > 0 {
@@ -60,11 +67,19 @@ func New(cfg Config) *Provider {
 		client: sdk.NewClient(opts...),
 		model:  cfg.Model,
 		effort: sdk.OutputConfigEffort(cfg.Effort),
-	}
+	}, nil
 }
 
 // Model implements llm.Provider.
 func (p *Provider) Model() string { return p.model }
+
+// Settings implements llm.Provider.
+func (p *Provider) Settings() string {
+	if p.effort == "" {
+		return "effort=default"
+	}
+	return "effort=" + string(p.effort)
+}
 
 // Complete implements llm.Provider.
 func (p *Provider) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {

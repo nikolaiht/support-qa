@@ -10,11 +10,14 @@ import (
 	"github.com/nikolaiht/support-qa/internal/evaluation"
 )
 
-// Filter selects evaluations. Empty fields match everything.
+// Filter selects evaluations. Each empty field of Judge matches anything;
+// reports set all of them, so they read exactly one judge's evaluations.
 type Filter struct {
-	RubricID   string
-	JudgeModel string
+	Judge evaluation.Judge
 }
+
+// ForJudge selects exactly one judge's evaluations.
+func ForJudge(j evaluation.Judge) Filter { return Filter{Judge: j} }
 
 // Store is the persistence contract shared by every implementation.
 type Store interface {
@@ -44,7 +47,7 @@ func (m *MemoryStore) Save(ctx context.Context, ev evaluation.Evaluation) error 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.byID[ev.ID] = ev
+	m.byID[ev.ID] = normalizeTimes(ev)
 	return nil
 }
 
@@ -80,8 +83,9 @@ func (m *MemoryStore) List(ctx context.Context, f Filter) ([]evaluation.Evaluati
 func (m *MemoryStore) Close(context.Context) error { return nil }
 
 func (f Filter) matches(ev evaluation.Evaluation) bool {
-	return (f.RubricID == "" || ev.RubricID == f.RubricID) &&
-		(f.JudgeModel == "" || ev.JudgeModel == f.JudgeModel)
+	eq := func(want, got string) bool { return want == "" || want == got }
+	return eq(f.Judge.RubricID, ev.RubricID) && eq(f.Judge.PromptID, ev.PromptID) &&
+		eq(f.Judge.Model, ev.Model) && eq(f.Judge.Settings, ev.Settings)
 }
 
 func sortEvaluations(evs []evaluation.Evaluation) {

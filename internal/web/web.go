@@ -36,10 +36,10 @@ type Lister interface {
 
 // Server renders insights for one rubric and judge model.
 type Server struct {
-	Store      Lister
-	Rubric     rubric.Rubric
-	JudgeModel string
-	Logger     *slog.Logger
+	Store  Lister
+	Rubric rubric.Rubric
+	Judge  evaluation.Judge
+	Logger *slog.Logger
 }
 
 // Handler returns the HTTP routes.
@@ -54,7 +54,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) report(ctx context.Context) (insights.Report, error) {
-	evs, err := s.Store.List(ctx, store.Filter{RubricID: s.Rubric.ID(), JudgeModel: s.JudgeModel})
+	evs, err := s.Store.List(ctx, store.ForJudge(s.Judge))
 	if err != nil {
 		return insights.Report{}, err
 	}
@@ -63,13 +63,12 @@ func (s *Server) report(ctx context.Context) (insights.Report, error) {
 
 type view struct {
 	insights.Report
-	RubricID   string
-	JudgeModel string
-	Criteria   []rubric.Criterion
-	Channels   []string
-	Topics     []string
-	Scored     int
-	Unscored   []outcomeCount
+	Judge    evaluation.Judge
+	Criteria []rubric.Criterion
+	Channels []string
+	Topics   []string
+	Scored   int
+	Unscored []outcomeCount
 }
 
 type outcomeCount struct {
@@ -84,7 +83,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := view{
-		Report: rep, RubricID: s.Rubric.ID(), JudgeModel: s.JudgeModel, Criteria: s.Rubric.Criteria,
+		Report: rep, Judge: s.Judge, Criteria: s.Rubric.Criteria,
 		Channels: insights.SortedKeys(rep.ByChannel), Topics: insights.SortedKeys(rep.ByTopic),
 		Scored: rep.Outcomes[evaluation.OutcomeScored],
 	}

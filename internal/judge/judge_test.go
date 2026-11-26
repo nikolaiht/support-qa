@@ -244,11 +244,79 @@ func TestEvaluate(t *testing.T) {
 			wantOutcome: evaluation.OutcomeTruncated, wantDetail: "max_tokens",
 		},
 		{
-			name: "provider error",
+			name: "transient provider error is an outcome",
 			resp: func(t *testing.T) (llm.Response, error) {
-				return llm.Response{}, fmt.Errorf("%w: claude api 401", llm.ErrPermanent)
+				return llm.Response{}, errors.New("claude api 529 (request req_1): overloaded")
 			},
-			wantOutcome: evaluation.OutcomeProviderError, wantDetail: "claude api 401",
+			wantOutcome: evaluation.OutcomeProviderError, wantDetail: "claude api 529",
+		},
+		{
+			name: "quote that starts inside a word",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
+					f["tone"] = finding{"pass", "x", ev(3, "hanks, I can see order")}
+				})), StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome:   evaluation.OutcomeScored,
+			wantDiscarded: map[string]string{"tone": evaluation.DiscardQuoteNotFound},
+		},
+		{
+			name: "quote that ends inside a word",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
+					f["tone"] = finding{"pass", "x", ev(3, "added a 5 EUR vouch")}
+				})), StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome:   evaluation.OutcomeScored,
+			wantDiscarded: map[string]string{"tone": evaluation.DiscardQuoteNotFound},
+		},
+		{
+			name: "empty quote",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
+					f["tone"] = finding{"pass", "x", ev(3, "  ")}
+				})), StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome:   evaluation.OutcomeScored,
+			wantDiscarded: map[string]string{"tone": evaluation.DiscardQuoteNotFound},
+		},
+		{
+			name: "negative turn",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
+					f["tone"] = finding{"pass", "x", ev(-1, "Thanks, I can see order")}
+				})), StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome:   evaluation.OutcomeScored,
+			wantDiscarded: map[string]string{"tone": evaluation.DiscardTurnOutOfRange},
+		},
+		{
+			name: "trailing brace after the object",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, validFindings()) + "}", StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: "malformed json",
+		},
+		{
+			name: "second object after the answer",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, validFindings()) + ` {"criteria":{}}`, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: "trailing data",
+		},
+		{
+			name: "criterion answered twice",
+			resp: func(t *testing.T) (llm.Response, error) {
+				// Keys marshal sorted, so the criteria object closes the
+				// document: insert a second "tone" before its closing brace.
+				valid := answer(t, validFindings())
+				if !strings.HasSuffix(valid, "}}}") {
+					t.Fatalf("unexpected answer shape: %s", valid)
+				}
+				text := valid[:len(valid)-2] + `,"tone":{"verdict":"fail","rationale":"x","evidence":[]}}}`
+				return llm.Response{Text: text, StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome: evaluation.OutcomeInvalidResponse, wantDetail: `duplicate key "tone"`,
 		},
 	}
 	for _, tt := range tests {
@@ -301,7 +369,8 @@ func TestEvaluate(t *testing.T) {
 					t.Fatalf("score = %v, want %v", s, tt.wantScore)
 				}
 			}
-			if got.ID != evaluation.Key("conv-test", rubric.V1.ID(), "fake") {
+			wantJudge := evaluation.Judge{RubricID: rubric.V1.ID(), PromptID: PromptID(rubric.V1), Model: "fake", Settings: "max_tokens=16000"}
+			if got.Judge != wantJudge || got.ID != evaluation.Key("conv-test", wantJudge) {
 				t.Fatalf("unexpected key %q", got.ID)
 			}
 		})
@@ -347,10 +416,29 @@ func TestStubProviderProducesValidAnswers(t *testing.T) {
 	}
 }
 
+func TestEvaluatePermanentErrorIsAnError(t *testing.T) {
+	p := &llm.Fake{Respond: func(ctx context.Context, req llm.Request) (llm.Response, error) {
+		return llm.Response{}, fmt.Errorf("%w: claude api 401", llm.ErrPermanent)
+	}}
+	_, err := New(p, rubric.V1, Options{}).Evaluate(context.Background(), testConv)
+	if !errors.Is(err, llm.ErrPermanent) {
+		t.Fatalf("err = %v, want ErrPermanent so the run stops instead of recording 40 failures", err)
+	}
+}
+
 func TestPromptIDIsPinned(t *testing.T) {
-	const pinned = "p1-a58aa79631e1"
-	if got := PromptID(); got != pinned {
-		t.Fatalf("PromptID() = %s, pinned %s: bump PromptVersion when you change the instructions", got, pinned)
+	const pinned = "p1-37ab4c0a6e19"
+	if got := PromptID(rubric.V1); got != pinned {
+		t.Fatalf("PromptID(v1) = %s, pinned %s: bump PromptVersion when you change what the model receives", got, pinned)
+	}
+}
+
+func TestPromptIDCoversRubricRenderingAndSchema(t *testing.T) {
+	changed := rubric.V1
+	changed.Criteria = append([]rubric.Criterion(nil), rubric.V1.Criteria...)
+	changed.Criteria[0].NotApplicableWhen = "" // changes the rendered rubric and the schema enum
+	if PromptID(changed) == PromptID(rubric.V1) {
+		t.Fatal("PromptID did not change with the rendered prompt and schema")
 	}
 }
 

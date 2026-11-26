@@ -23,8 +23,15 @@ import (
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	os.Exit(run(ctx, os.Args[1:]))
+	// After the first signal, restore default handling, so a second Ctrl-C
+	// during the shutdown grace period terminates immediately.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	code := run(ctx, os.Args[1:])
+	stop()
+	os.Exit(code)
 }
 
 type command struct {
@@ -66,7 +73,9 @@ func run(ctx context.Context, args []string) int {
 			return 0
 		case errors.Is(err, flag.ErrHelp):
 			return 2
-		case errors.Is(err, context.Canceled):
+		// Any failure after a shutdown signal is the interruption, even
+		// when a dependency wraps it without context.Canceled.
+		case errors.Is(err, context.Canceled) || ctx.Err() != nil:
 			log.Warn("interrupted; run the same command again to resume")
 			return 130
 		default:

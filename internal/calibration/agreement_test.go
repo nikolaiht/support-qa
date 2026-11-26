@@ -21,6 +21,9 @@ func TestKappa(t *testing.T) {
 		{name: "chance level", c: Confusion{{25, 25, 0}, {25, 25, 0}, {0, 0, 0}}, want: 0, wantOK: true},
 		// Classic textbook example: po = 0.7, pe = 0.5, kappa = 0.4.
 		{name: "textbook", c: Confusion{{20, 5, 0}, {10, 15, 0}, {0, 0, 0}}, want: 0.4, wantOK: true},
+		// Three classes: po = 0.9, row totals 4/3/3, column totals 4/4/2,
+		// pe = (16+12+6)/100 = 0.34, kappa = 0.56/0.66.
+		{name: "three classes", c: Confusion{{4, 0, 0}, {0, 3, 0}, {0, 1, 2}}, want: 0.56 / 0.66, wantOK: true},
 		{name: "worse than chance", c: Confusion{{0, 5, 0}, {5, 0, 0}, {0, 0, 0}}, want: -1, wantOK: true},
 		{name: "single class both raters", c: Confusion{{7, 0, 0}, {0, 0, 0}, {0, 0, 0}}, wantOK: false},
 		{name: "empty", c: Confusion{}, wantOK: false},
@@ -94,12 +97,14 @@ func TestCompare(t *testing.T) {
 			t.Fatalf("tone discarded = %d", ca.Discarded)
 		}
 	}
-	// a: human 1.0 vs judge 1.0; b: human 1.0 vs judge 0.0 → MAE 0.5.
+	// a: reference 1.0 vs judge 1.0. b: judge fails every counted criterion
+	// (tone is discarded, so it drops out of both scores): 1.0 vs 0.0.
+	// MAE = 0.5.
 	if res.ScorePairs != 2 || res.ScoreMAE != 0.5 {
 		t.Fatalf("score MAE = %v over %d", res.ScoreMAE, res.ScorePairs)
 	}
 
-	md := Markdown(res, ReportMeta{RubricID: "v1-x", PromptID: "p1-x", JudgeModel: "m", Labeler: "nikolai", Generated: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)}, rubric.V1)
+	md := Markdown(res, ReportMeta{Judge: evaluation.Judge{RubricID: "v1-x", PromptID: "p1-x", Model: "m", Settings: "s"}, Labeler: "nikolai", Generated: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)}, rubric.V1)
 	for _, want := range []string{"# Calibration report", "| tone |", "Cohen", "Disagreements", "Not judged with this rubric and model: 1 (`d`)", "Judged as `invalid_response`, so not compared: 1 (`c`)"} {
 		if !strings.Contains(md, want) {
 			t.Errorf("report missing %q", want)
@@ -151,5 +156,29 @@ func TestReadLabelsLaterLineWins(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Verdicts["tone"] != rubric.Fail {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestScoreMAEUsesTheSameCriteria(t *testing.T) {
+	// The reference fails tone, everything else passes. The judge passes
+	// everything but its tone finding was discarded. Over the criteria that
+	// count for the judge, both scores are 1.0.
+	ref := all(rubric.Pass)
+	ref["tone"] = rubric.Fail
+	res := Compare(rubric.V1, []Label{label("a", ref)}, []evaluation.Evaluation{scored("a", rubric.Pass, "tone")})
+	if res.ScorePairs != 1 || res.ScoreMAE != 0 {
+		t.Fatalf("MAE = %v over %d, want 0: a discarded finding must drop out of both scores", res.ScoreMAE, res.ScorePairs)
+	}
+}
+
+func TestMacroKappa(t *testing.T) {
+	res := Result{Criteria: []CriterionAgreement{
+		{CriterionID: "a", Confusion: Confusion{{5, 0, 0}, {0, 5, 0}, {0, 0, 0}}},    // 1.0
+		{CriterionID: "b", Confusion: Confusion{{20, 5, 0}, {10, 15, 0}, {0, 0, 0}}}, // 0.4
+		{CriterionID: "c", Confusion: Confusion{{7, 0, 0}, {0, 0, 0}, {0, 0, 0}}},    // undefined
+	}}
+	k, n := res.MacroKappa()
+	if n != 2 || math.Abs(k-0.7) > 1e-9 {
+		t.Fatalf("MacroKappa() = %v over %d, want 0.7 over 2", k, n)
 	}
 }

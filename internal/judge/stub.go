@@ -25,6 +25,9 @@ var agentTurn = regexp.MustCompile(`(?m)^\[(\d+)\] AGENT: (.+)$`)
 // Model implements llm.Provider.
 func (s StubProvider) Model() string { return "stub" }
 
+// Settings implements llm.Provider.
+func (s StubProvider) Settings() string { return "" }
+
 // Complete implements llm.Provider.
 func (s StubProvider) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
 	if err := ctx.Err(); err != nil {

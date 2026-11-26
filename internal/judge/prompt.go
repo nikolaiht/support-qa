@@ -3,6 +3,7 @@ package judge
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -10,9 +11,11 @@ import (
 	"github.com/nikolaiht/support-qa/internal/rubric"
 )
 
-// PromptVersion names the instruction template below. The PromptID stored
-// with each evaluation also carries a hash of the template, and a test pins
-// it, so prompt edits are as visible as rubric edits.
+// PromptVersion names the prompt. The PromptID stored with each evaluation
+// adds a hash of everything the model receives apart from the conversation
+// itself (instructions, rubric rendering, transcript format and response
+// schema), and a test pins it, so prompt edits are as visible as rubric
+// edits.
 const PromptVersion = "p1"
 
 const instructions = `You are a quality reviewer for the customer support team of a food and grocery delivery platform. You assess one support conversation at a time against a fixed rubric, so that support agents get fair, specific feedback.
@@ -32,10 +35,29 @@ Rationale: one or two sentences per criterion explaining the verdict with refere
 
 Coaching note: one or two sentences addressed to the agent with the single most useful thing to keep doing or to change.`
 
-// PromptID identifies the instruction template, e.g. "p1-1a2b3c4d5e6f".
-func PromptID() string {
-	sum := sha256.Sum256([]byte(instructions))
-	return PromptVersion + "-" + hex.EncodeToString(sum[:])[:12]
+// fingerprintConversation is rendered into the prompt fingerprint, so a
+// change to the transcript or user-message format changes the PromptID.
+var fingerprintConversation = conversation.Conversation{
+	ID:      "fingerprint",
+	Channel: conversation.ChannelPhone,
+	Turns: []conversation.Turn{
+		{Speaker: conversation.SpeakerCustomer, Text: "my order is late"},
+		{Speaker: conversation.SpeakerAgent, Text: "I'm sorry, let me check that."},
+	},
+}
+
+// PromptID identifies the prompt for a rubric, e.g. "p1-1a2b3c4d5e6f".
+func PromptID(r rubric.Rubric) string {
+	schema, err := json.Marshal(ResponseSchema(r)) // map keys marshal sorted
+	if err != nil {
+		panic(fmt.Sprintf("judge: marshal schema: %v", err))
+	}
+	h := sha256.New()
+	for _, part := range [][]byte{[]byte(SystemPrompt(r)), []byte(UserPrompt(fingerprintConversation)), schema} {
+		h.Write(part)
+		h.Write([]byte{0})
+	}
+	return PromptVersion + "-" + hex.EncodeToString(h.Sum(nil))[:12]
 }
 
 // SystemPrompt renders the instructions, rubric and policy. It is identical

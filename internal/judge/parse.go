@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nikolaiht/support-qa/internal/conversation"
@@ -42,13 +44,18 @@ func invalid(format string, args ...any) error {
 // outputs, a schema bug or a model regression all end here as a named
 // invalid response instead of a score.
 func parseResponse(text string, r rubric.Rubric) ([]evaluation.Finding, string, error) {
+	// encoding/json keeps the last of duplicate keys silently; a judge that
+	// answers a criterion twice has not answered it.
+	if err := rejectDuplicateKeys(text); err != nil {
+		return nil, "", invalid("%v", err)
+	}
 	dec := json.NewDecoder(strings.NewReader(text))
 	dec.DisallowUnknownFields()
 	var raw rawResponse
 	if err := dec.Decode(&raw); err != nil {
 		return nil, "", invalid("malformed json: %v", err)
 	}
-	if dec.More() {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, "", invalid("trailing data after json object")
 	}
 	if raw.Criteria == nil {
@@ -104,6 +111,56 @@ func parseResponse(text string, r rubric.Rubric) ([]evaluation.Finding, string, 
 	return findings, strings.TrimSpace(*raw.CoachingNote), nil
 }
 
+// rejectDuplicateKeys walks the token stream and fails on any object that
+// repeats a key, at any depth.
+func rejectDuplicateKeys(text string) error {
+	dec := json.NewDecoder(strings.NewReader(text))
+	type frame struct {
+		object    bool
+		expectKey bool
+		keys      map[string]bool
+	}
+	var stack []*frame
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("malformed json: %w", err)
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{', '[':
+				if top != nil && top.object {
+					top.expectKey = true // the container is this key's value
+				}
+				stack = append(stack, &frame{object: d == '{', expectKey: d == '{', keys: map[string]bool{}})
+			case '}', ']':
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if top == nil || !top.object {
+			continue
+		}
+		if top.expectKey {
+			key, _ := tok.(string)
+			if top.keys[key] {
+				return fmt.Errorf("duplicate key %q", key)
+			}
+			top.keys[key] = true
+			top.expectKey = false
+			continue
+		}
+		top.expectKey = true // a scalar value; the next token is a key
+	}
+}
+
 // minQuoteWords keeps evidence meaningful: a one-word quote such as "yes"
 // can be found in almost any conversation and proves nothing.
 const minQuoteWords = 2
@@ -139,7 +196,7 @@ func verifyEvidence(f evaluation.Finding, c rubric.Criterion, conv conversation.
 			return discard(evaluation.DiscardWrongSpeaker)
 		}
 		quote := normalize(e.Quote)
-		if quote == "" || !strings.Contains(normalize(turn.Text), quote) {
+		if quote == "" || !containsWords(normalize(turn.Text), quote) {
 			return discard(evaluation.DiscardQuoteNotFound)
 		}
 		if len(strings.Fields(quote)) < minQuoteWords {
@@ -158,6 +215,47 @@ func verifyEvidence(f evaluation.Finding, c rubric.Criterion, conv conversation.
 	f.Status = evaluation.FindingAccepted
 	return f
 }
+
+// containsWords reports whether quote occurs in text starting and ending at
+// word boundaries, so "able to offer a refund" does not match inside
+// "unable to offer a refund". Every occurrence is tried.
+func containsWords(text, quote string) bool {
+	for from := 0; from <= len(text)-len(quote); {
+		i := strings.Index(text[from:], quote)
+		if i < 0 {
+			return false
+		}
+		start, end := from+i, from+i+len(quote)
+		if boundaryBefore(text, start, quote) && boundaryAfter(text, end, quote) {
+			return true
+		}
+		_, size := utf8.DecodeRuneInString(text[start:])
+		from = start + size
+	}
+	return false
+}
+
+// A quote that itself starts (ends) with punctuation is already anchored;
+// otherwise the neighbouring rune must not be a letter or digit.
+func boundaryBefore(text string, start int, quote string) bool {
+	first, _ := utf8.DecodeRuneInString(quote)
+	if !isWordRune(first) || start == 0 {
+		return true
+	}
+	prev, _ := utf8.DecodeLastRuneInString(text[:start])
+	return !isWordRune(prev)
+}
+
+func boundaryAfter(text string, end int, quote string) bool {
+	last, _ := utf8.DecodeLastRuneInString(quote)
+	if !isWordRune(last) || end == len(text) {
+		return true
+	}
+	next, _ := utf8.DecodeRuneInString(text[end:])
+	return !isWordRune(next)
+}
+
+func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
 // normalize makes the verbatim check robust to differences a model cannot
 // see or control: runs of whitespace and typographic quote characters. It is
