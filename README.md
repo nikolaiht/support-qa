@@ -18,24 +18,26 @@ conversations.jsonl ──► worker pool ──► judge ──► Claude (stru
 - **Versioned rubric in code.** Five criteria: order verification, empathy, refund policy, resolution and tone. Each one states when it passes, fails or does not apply, and whose words count as evidence. The refund policy is part of the rubric. A test pins the rubric's content hash, so a released rubric cannot change silently: a change becomes v2.
 - **Structured judge.** One Claude call per conversation, constrained to a JSON schema generated from the rubric, and validated again in Go. Each criterion gets pass, fail or not applicable, with a rationale and quotes as evidence.
 - **Failures are named, never scored.** `invalid_response`, `refused`, `truncated` and `provider_error` are outcomes in their own right. They are counted and retried, and they never become a zero.
-- **Evidence must be verbatim.** A finding whose quote is not found word for word in the cited turn, comes from the wrong speaker, or is too short to prove anything, is kept as `discarded` and left out of every pass rate.
+- **Evidence must be verbatim.** A finding whose quote is not found word for word in the cited turn, at word boundaries, or comes from a speaker the criterion does not allow, is kept as `discarded` and left out of every pass rate. A verbatim quote too short to prove anything (a customer's "ok") is set aside, and the finding stands only if a real quote remains.
+- **Judges never mix.** Every evaluation records its judge: rubric version, prompt fingerprint (instructions, rendering and response schema), model and settings. Reports read exactly one judge, so changing the prompt or the effort level starts a new series instead of blending into the old one.
 - **Calibration.** The judge's verdicts are compared with reference labels per criterion: agreement, Cohen's kappa, confusion matrices, and every disagreement with the judge's rationale. A blind labeling CLI is included for human labels.
 - **Insights.** Pass rates per criterion, channel and topic, weekly trends, and the lowest-scoring conversations with coaching notes. Available as a CLI report, a JSON API and a small dashboard.
 
 ## Idiomatic Go, in short
 
-- A worker pool over channels caps concurrent model calls. Every judgement has its own `context` deadline, and the SDK retries 429 and 5xx with backoff.
-- Clean shutdown on SIGINT and SIGTERM: dispatching stops, in-flight calls get a grace period to finish and be saved, and nothing that was cut off is recorded as a failure. Runs are idempotent upserts keyed on conversation, rubric and model, so an interrupted run resumes where it stopped.
-- Small, consumer-defined interfaces: `llm.Provider` (two methods) for the model and `store.Store` for persistence. The tests use a scripted fake that records peak concurrency. An offline `stub` provider runs the whole pipeline without an API key.
-- Explicit error handling with wrapped errors, and permanent errors (400, 401, 404) told apart from transient ones.
+- A worker pool over channels caps concurrent model calls. Every judgement has its own `context` deadline, each HTTP attempt has a shorter one, and the SDK retries 429, 5xx and stalled attempts with backoff.
+- Clean shutdown on SIGINT and SIGTERM. Dispatching stops at once, and in-flight calls get a grace period to finish. Every result that comes back is saved on its own deadline, because the call has been paid for. Nothing that was cut off is recorded as a failure, and a second Ctrl-C exits immediately. The dashboard drains in-flight requests before it stops.
+- Idempotent runs: evaluations are upserts keyed on conversation and judge. Resume skips what is already scored, using one query. `-force` re-judges, but never replaces a scored result with a failure from, say, an API outage.
+- Errors are wrapped explicitly. Permanent provider errors (400, 401, 404, an invalid setting) stop the run and exit non-zero instead of recording 40 identical failures. Transient errors become a retried outcome.
+- Interfaces are declared by the packages that use them: `pipeline.Evaluator` and `pipeline.Store`, `web.Lister`, and the two-method `llm.Provider`. The tests use a scripted fake provider that records peak concurrency. An offline `stub` provider runs the whole pipeline without an API key.
 - Structured logging with `log/slog`: text in a terminal, JSON in the container.
-- Table-driven tests throughout, run with `-race`. The MongoDB store passes the same contract test as the in-memory store, against a real MongoDB in CI.
+- Table-driven tests throughout, run with `-race`. Shutdown tests use `testing/synctest`, so they are deterministic and do not sleep. The MongoDB store passes the same contract test as the in-memory store, as a full round trip with `reflect.DeepEqual`, against a real MongoDB in CI.
 
 Design decisions and alternatives are in [RFC 0001](docs/rfc/0001-llm-judge-for-support-conversations.md).
 
 ## Calibration results
 
-Judge: `claude-opus-5-5` at effort `medium`, rubric `v1-70670079917d`, prompt `p1-a58aa79631e1`. Full report: [reports/calibration-v1.md](reports/calibration-v1.md). Raw evaluations, including the model's answers: [reports/evaluations-v1.jsonl](reports/evaluations-v1.jsonl).
+Judge: `claude-opus-5-5`, settings `effort=medium max_tokens=16000`, rubric `v1-70670079917d`, prompt `p1-37ab4c0a6e19`. Full report: [reports/calibration-v1.md](reports/calibration-v1.md). Raw evaluations, including the model's answers: [reports/evaluations-v1.jsonl](reports/evaluations-v1.jsonl).
 
 | Criterion | Agreement with reference | Cohen's kappa |
 |---|---:|---:|
@@ -44,12 +46,15 @@ Judge: `claude-opus-5-5` at effort `medium`, rubric `v1-70670079917d`, prompt `p
 | refund_policy | 100% | 1.00 |
 | resolution | 98% | 0.92 |
 | tone | 92% | 0.76 |
-| **all criteria** | **97%** | **0.95** |
+| **mean of criteria** | **98%** | **0.93** |
 
 - **Outcomes:** 40 of 40 conversations scored. No invalid responses, refusals or truncations.
-- **Evidence checks:** 1 of 200 verdicts was discarded. The judge quoted the agent's refund sentence correctly but cited turn 5, while the sentence is in turn 3. One customer "ok" was set aside as too short to prove anything, and the finding stood on its other quotes.
-- **Stability:** two full runs gave the same verdict on 199 of 200 criteria. The one that flipped (tone in `conv-015`) is also one of the disagreements below, which suggests that instability concentrates on borderline cases.
-- **Cost and latency:** USD 0.87 for 40 conversations, about 2 cents each. The rubric and policy are served from the prompt cache after the first call. Median latency was 8.6 s per conversation, and the whole run took 88 s with 4 workers.
+Kappa is the mean of the per-criterion kappas. Pooling all 200 verdicts into one matrix gives 0.95, but that number is inflated by the criteria's different base rates, so the report leads with the mean.
+
+- **Outcomes:** 40 of 40 conversations scored. No invalid responses, refusals or truncations.
+- **Evidence checks:** no verdict was discarded in this run. In an earlier run the check did its job: the judge quoted an agent's refund sentence correctly but cited turn 5, while the sentence is in turn 3, and that finding was discarded. A customer's one-word "unbelievable" was set aside as evidence, and the finding stood on its other quotes.
+- **Stability:** three full runs gave the same verdict on 199 of 200 criteria. The one that flipped (tone in `conv-015`, pass once and fail twice) is also one of the disagreements below. Instability concentrates on borderline cases, which is where a production setup would take the majority of several runs, or send the case to a human.
+- **Cost and latency:** USD 0.95 for 40 conversations, a little over 2 cents each. The rubric and policy are served from the prompt cache after the first calls. Latency per conversation was 8.8 s at the median and 11.1 s at p90. The whole run took 90 s with 4 workers.
 
 **What the disagreements say.** Every disagreement was read against the transcript. None is a judge failure in the sense of invented evidence. They point at the rubric:
 
@@ -61,7 +66,7 @@ The reference labels stay as designed, unchanged after the judge's output had be
 
 **Limits of this measurement.** The conversations were written, with LLM assistance, to show each behaviour clearly, and the judge belongs to the same model family. This agreement is therefore an upper bound and a regression baseline, not evidence of production accuracy. Real conversations are messier. Before scores are shown to anyone, the judge needs calibrating against human labels on real transcripts (`support-qa label`, then `make calibrate-human`). The rollout plan is in the RFC.
 
-**Insights from the scored data.** Refund policy is the weakest criterion (41% pass): agents exceed policy, demand photos the policy does not require, or state the wrong refund timeline. Empathy improved from October to November, from 40–60% to 75–83% weekly. That trend was deliberately built into the synthetic data, and the pipeline recovers it.
+**Insights from the scored data.** Refund policy is the weakest criterion (43% pass): agents exceed policy, demand photos the policy does not require, or state the wrong refund timeline. Empathy improved from October to November, from 40–60% to 75–83% weekly. That trend was deliberately built into the synthetic data, and the pipeline recovers it.
 
 ## Run it
 

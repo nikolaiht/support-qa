@@ -23,7 +23,9 @@ Out of scope for now: live ingestion from the support platform, per-agent dashbo
 
 The rubric (`internal/rubric/v1.go`) is Go code, reviewed like any other change. Each criterion states its question, when it passes, when it fails, when it is not applicable (or that it always applies), and whose words may serve as evidence. The refund policy the agents follow is part of the rubric, because the `refund_policy` criterion cannot be judged without it.
 
-Every rubric has a content fingerprint, and a test pins it. Editing v1 fails CI, so a change has to become v2. The prompt instructions are pinned the same way (`judge.PromptID`). Each evaluation stores the rubric id, prompt id and judge model, so old and new scores never mix in one report.
+Every rubric has a content fingerprint, and a test pins it. Editing v1 fails CI, so a change has to become v2. The prompt is pinned the same way. `judge.PromptID` hashes everything the model receives apart from the conversation itself: the rendered system prompt, the transcript format and the response schema.
+
+Each evaluation records its judge: rubric id, prompt id, model and settings (effort, output limit). The judge is part of the evaluation key, and every report reads exactly one judge. Changing the prompt, the model or the effort level starts a new series of evaluations and never blends into the old one. Comparing two judges, for example a lower effort level, means running both and calibrating both.
 
 Alternative considered: the rubric in a database, editable by support leads. That gives faster iteration, but scores could change meaning without review, and nothing ties a stored score to the text it was judged against. That fits a later stage, once there is a review workflow in place.
 
@@ -50,12 +52,16 @@ Structured outputs reduce malformed answers, but the judge validates everything 
 
 Only `scored` evaluations enter scores. The rest are counted on the dashboard and retried on the next run.
 
+Validation is strict where `encoding/json` is lenient: a criterion answered twice (duplicate keys) and data after the JSON object both make the answer invalid.
+
+Provider errors come in two kinds. Transient ones (overload, timeouts, 5xx after the SDK's retries) are a `provider_error` outcome for that conversation. Permanent ones (a bad key, an invalid request or setting) would fail every conversation the same way. They stop the run, and the command exits non-zero.
+
 Inside a scored answer, each finding is checked against the transcript. There are two kinds of bad evidence, handled differently:
 
 - **Integrity failures discard the finding.** A quote that is not verbatim in the turn it cites, a turn that does not exist, or a quote from a speaker the criterion does not allow (the agent's words are required for criteria about the agent's conduct) means the rationale rests on something the conversation does not say. The finding is kept, marked `discarded` with a reason, and left out of pass rates.
 - **Weak quotes are set aside.** A verbatim quote of fewer than two words, such as a customer's "no", proves little on its own. It is moved to `ignored_evidence`, and the finding stands if at least one strong quote remains.
 
-Matching ignores runs of whitespace and typographic quote and dash characters, nothing else. Discarding a single finding rather than the whole answer keeps the verified parts usable, and the discard rate per criterion becomes a quality signal of its own. The first calibration run showed why the two kinds need different handling: a rule that discarded any finding with a one-word quote threw away two correct verdicts whose other quotes were sound.
+A match must start and end at word boundaries, so "able to offer a refund" does not match inside "unable to offer a refund". Matching ignores runs of whitespace and typographic quote and dash characters, nothing else. Discarding a single finding rather than the whole answer keeps the verified parts usable, and the discard rate per criterion becomes a quality signal of its own. The first calibration run showed why the two kinds need different handling: a rule that discarded any finding with a one-word quote threw away two correct verdicts whose other quotes were sound.
 
 The model's raw answer is stored with every evaluation, so an `invalid_response` or a surprising verdict can be debugged from what the model actually returned.
 
@@ -67,11 +73,15 @@ The judge model is configuration, but it is part of the evaluation key. Changing
 
 `internal/pipeline` runs a fixed pool of workers fed by a channel. The pool size caps concurrent model calls. The SDK retries 429, 5xx and connection errors with backoff, and every judgement has its own `context` deadline, so one slow call cannot stall the run.
 
-On SIGINT or SIGTERM the dispatcher stops handing out work. In-flight calls get a grace period to finish and be saved. After the grace period they are cancelled. A cancelled call is not recorded as a failure, so the next run picks it up. Runs are idempotent: the key is conversation, rubric and model, writes are upserts, and conversations that already have a scored evaluation are skipped unless `-force` is set.
+Each HTTP attempt has its own, shorter deadline, so a stalled connection is retried instead of using up the whole call.
+
+On SIGINT or SIGTERM the dispatcher stops handing out work at once. In-flight calls get a grace period to finish. Results are saved on their own deadline, detached from the shutdown, because the call has been paid for. After the grace period the remaining calls are cancelled, and a cancelled call is not recorded as a failure, so the next run picks it up. A second signal exits immediately.
+
+Runs are idempotent. The key is conversation and judge, and writes are upserts. Conversations that already have a scored evaluation are skipped, found with one query. `-force` re-judges them, but never replaces a scored result with an unscored one, so a re-run during an API outage cannot wipe the data.
 
 ### Interfaces at the seams
 
-The judge depends on a two-method `llm.Provider` interface, not on the SDK. Tests use a scripted fake that also records peak concurrency. An offline `stub` provider lets anyone run the whole pipeline without an API key, under its own model name so stub results never mix with real ones. Persistence is behind a `store.Store` interface with a MongoDB and an in-memory implementation. Both pass the same contract test, and CI runs it against a real MongoDB service container.
+The judge depends on a two-method `llm.Provider` interface, not on the SDK. Tests use a scripted fake that also records peak concurrency. An offline `stub` provider lets anyone run the whole pipeline without an API key, under its own model name so stub results never mix with real ones. Consumers declare the interfaces they need (`pipeline.Store`, `pipeline.Evaluator`, `web.Lister`). MongoDB and an in-memory store both satisfy them. Both pass the same contract test, a full round trip compared with `reflect.DeepEqual`, and CI runs it against a real MongoDB service container.
 
 ### Storage
 
@@ -98,7 +108,7 @@ A disagreement is a prompt for review, not automatically a judge error. Each one
 
 ## Risks
 
-- **Prompt injection from customer text.** The transcript is marked as data and the prompt says to ignore instructions inside it. The verbatim-evidence check limits the damage: a manipulated verdict still needs a real quote.
+- **Prompt injection from customer text.** The transcript is marked as data, and the prompt says to ignore instructions inside it. Each turn is rendered on a single line, so customer text cannot forge a turn for another speaker, and transcript tags inside a turn are rejected at load. The verbatim-evidence check limits the damage further: a manipulated verdict still needs a real quote from an allowed speaker.
 - **Speech-to-text errors.** Phone transcripts contain misrecognised words. The prompt tells the judge not to penalise transcription noise. Channel is a reporting dimension, so a gap between chat and phone shows up.
 - **Personal data.** Real transcripts contain names, addresses and payment details. Production would redact them before the model call and set retention on the evaluations collection. This repository uses synthetic data only.
 - **Cost.** One call per conversation, with a cached system prompt. The effort level is configurable, and calibration shows whether a lower level keeps agreement.
@@ -107,4 +117,4 @@ A disagreement is a prompt for review, not automatically a judge error. Each one
 
 - Should some criteria be weighted? `refund_policy` errors cost money, while tone is about reputation.
 - Should criteria that judges handle poorly become a human review queue instead of a score?
-- Would sampling several judgements per conversation and taking the majority improve agreement enough to justify the cost?
+- Would sampling several judgements per conversation and taking the majority improve agreement enough to justify the cost? Across three runs, the only verdict that changed was on a borderline case, so majority voting may be worth it only where runs disagree.
