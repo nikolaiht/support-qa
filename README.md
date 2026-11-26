@@ -4,7 +4,11 @@
 
 A Go service that scores customer-support conversations, chat and transcribed phone calls, against a versioned quality rubric with an LLM judge. It turns the results into scores, trends and coaching notes, and measures how far the judge can be trusted.
 
-This is a demo project. It runs on synthetic data: 40 fictional conversations from a food and grocery delivery platform (late deliveries, missing and damaged items, refunds). It has not run in production, and there is no real customer data in it.
+This is a demo project. I have built this kind of system before, in another language, and made this one to show how I would build it in Go. It has not run in production.
+
+I built it in a short time with an AI coding assistant, which is why the first commits are large and close together. The domain knowledge, the design decisions and the review are mine.
+
+It runs on synthetic data: 40 fictional conversations from a food and grocery delivery platform (late deliveries, missing and damaged items, refunds). There is no real customer data in it.
 
 ```
 conversations.jsonl ──► worker pool ──► judge ──► Claude (structured output)
@@ -153,3 +157,7 @@ reports/                 calibration report and evaluation export
 `data/conversations.jsonl` holds 40 synthetic conversations: 24 chat and 16 phone, over seven weeks in October and November 2026. The phone conversations are written like speech-to-text output, with fillers, false starts and misrecognised words. The set mixes well-handled, mixed and poorly handled conversations, with edge cases such as compensation beyond policy, a needless photo demand, a correctly declined late claim, an abusive customer, and a call that drops mid-conversation.
 
 Each conversation has a `design_note`, hidden from the judge and from the labeling CLI. `data/reference/design-intent.jsonl` holds the verdicts each conversation was written to have. These are the reference labels for calibration. They show whether the judge recovers the behaviour that was deliberately put into the data. They are not a substitute for human labels on real conversations. `support-qa label` produces those.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
