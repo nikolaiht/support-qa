@@ -1,0 +1,153 @@
+package calibration
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/nikolaiht/support-qa/internal/evaluation"
+	"github.com/nikolaiht/support-qa/internal/rubric"
+)
+
+// ReportMeta identifies what was calibrated.
+type ReportMeta struct {
+	RubricID   string
+	PromptID   string
+	JudgeModel string
+	Labeler    string
+	Dataset    string
+	Generated  time.Time
+}
+
+// Strength names a kappa value on the Landis & Koch scale, the convention
+// most annotation work reports against.
+func Strength(k float64) string {
+	switch {
+	case k < 0:
+		return "worse than chance"
+	case k <= 0.20:
+		return "slight"
+	case k <= 0.40:
+		return "fair"
+	case k <= 0.60:
+		return "moderate"
+	case k <= 0.80:
+		return "substantial"
+	default:
+		return "almost perfect"
+	}
+}
+
+func pct(v float64, ok bool) string {
+	if !ok {
+		return "–"
+	}
+	return fmt.Sprintf("%.0f%%", v*100)
+}
+
+func kappa(c Confusion) string {
+	k, ok := c.Kappa()
+	if !ok {
+		return "undefined"
+	}
+	return fmt.Sprintf("%.2f (%s)", k, Strength(k))
+}
+
+// Markdown renders the calibration result as a report for the repository.
+func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
+	var b strings.Builder
+	w := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
+
+	w("# Calibration report\n\n")
+	w("Agreement between the LLM judge and a human labeler on the same conversations.\n\n")
+	w("| | |\n|---|---|\n")
+	w("| Rubric | `%s` |\n| Prompt | `%s` |\n| Judge model | `%s` |\n| Human labeler | %s |\n", meta.RubricID, meta.PromptID, meta.JudgeModel, meta.Labeler)
+	if meta.Dataset != "" {
+		w("| Dataset | `%s` |\n", meta.Dataset)
+	}
+	w("| Generated | %s |\n\n", meta.Generated.UTC().Format("2006-01-02 15:04 MST"))
+
+	w("## Coverage\n\n")
+	w("- Conversations labeled: %d\n", res.Labeled)
+	w("- Compared (labeled and scored by the judge): %d\n", res.Compared)
+	if len(res.MissingJudgement) > 0 {
+		w("- Not judged with this rubric and model: %d (%s)\n", len(res.MissingJudgement), codeList(res.MissingJudgement))
+	}
+	for _, o := range evaluation.Outcomes {
+		if ids := res.Unscored[o]; len(ids) > 0 {
+			w("- Judged as `%s`, so not compared: %d (%s)\n", o, len(ids), codeList(ids))
+		}
+	}
+	discarded := 0
+	for _, ca := range res.Criteria {
+		discarded += ca.Discarded
+	}
+	w("- Criterion verdicts discarded because the judge's quote was not verbatim: %d\n\n", discarded)
+
+	w("## Agreement per criterion\n\n")
+	w("Cohen's kappa corrects raw agreement for the agreement expected by chance. ")
+	w("It is undefined when both raters gave one single verdict throughout.\n\n")
+	w("| Criterion | Pairs | Agreement | Cohen's kappa | Discarded |\n|---|---:|---:|---|---:|\n")
+	for _, ca := range res.Criteria {
+		a, ok := ca.Confusion.Agreement()
+		w("| %s | %d | %s | %s | %d |\n", ca.CriterionID, ca.Confusion.N(), pct(a, ok), kappa(ca.Confusion), ca.Discarded)
+	}
+	a, ok := res.Overall.Agreement()
+	w("| **all criteria** | %d | %s | %s | %d |\n\n", res.Overall.N(), pct(a, ok), kappa(res.Overall), discarded)
+	if res.ScorePairs > 0 {
+		w("Conversation score (share of applicable criteria passed): mean absolute difference between human and judge is %.2f over %d conversations.\n\n", res.ScoreMAE, res.ScorePairs)
+	}
+
+	w("## Confusion matrices\n\nRows are the human verdict, columns the judge verdict.\n\n")
+	for _, ca := range res.Criteria {
+		if ca.Confusion.N() == 0 {
+			continue
+		}
+		title := ca.CriterionID
+		if c, ok := r.Criterion(ca.CriterionID); ok {
+			title = c.Title
+		}
+		w("### %s\n\n| human \\ judge | pass | fail | n/a |\n|---|---:|---:|---:|\n", title)
+		for i, v := range rubric.Verdicts {
+			row := ca.Confusion[i]
+			w("| %s | %d | %d | %d |\n", v, row[0], row[1], row[2])
+		}
+		w("\n")
+	}
+
+	w("## Disagreements\n\n")
+	if len(res.Disagreements) == 0 {
+		w("None.\n")
+		return b.String()
+	}
+	w("Each disagreement is a candidate for a rubric clarification, a prompt change or a labeling correction. ")
+	w("Review them before changing anything: a disagreement is not automatically the judge's error.\n\n")
+	current := ""
+	for _, d := range res.Disagreements {
+		if d.CriterionID != current {
+			current = d.CriterionID
+			w("### %s\n\n", current)
+		}
+		w("- conversation `%s`: human **%s**, judge **%s**. %s", d.ConversationID, d.Human, d.Judge, oneLine(d.Rationale))
+		for _, e := range d.Evidence {
+			w(" Evidence [%d]: \"%s\".", e.Turn, oneLine(e.Quote))
+		}
+		if d.HumanNote != "" {
+			w(" Labeler note: %s", oneLine(d.HumanNote))
+		}
+		w("\n")
+	}
+	return b.String()
+}
+
+func codeList(ids []string) string {
+	q := make([]string, len(ids))
+	for i, id := range ids {
+		q[i] = "`" + id + "`"
+	}
+	return strings.Join(q, ", ")
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}

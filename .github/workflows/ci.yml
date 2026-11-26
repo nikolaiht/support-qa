@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.adminCommand(\"ping\").ok'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: go vet
+        run: go vet ./...
+      - name: go test (race detector, MongoDB contract tests included)
+        run: go test -race -count=1 ./...
+        env:
+          SUPPORT_QA_TEST_MONGO_URI: mongodb://localhost:27017
+      - name: offline end-to-end run with the stub provider
+        run: |
+          go run ./cmd/support-qa judge -provider stub -concurrency 8
+          go run ./cmd/support-qa report -provider stub
+        env:
+          SUPPORT_QA_MONGO_URI: mongodb://localhost:27017
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: build image
+        run: docker build -t support-qa:ci .

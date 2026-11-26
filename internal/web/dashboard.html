@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Support QA</title>
+<style>
+  :root { --bg:#f7f7f5; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e3e2dd; --accent:#2f6f5e; --bad:#b4452f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161615; --fg:#ecebe6; --muted:#9a9a93; --card:#1f1f1d; --line:#33332f; --accent:#6fbfa6; --bad:#e2846f; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:1040px; margin:0 auto; padding:32px 16px 64px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:15px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); margin:36px 0 12px; }
+  .meta { color:var(--muted); font-size:13px; }
+  code { font-size:12px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:12px; margin-top:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .card b { display:block; font-size:24px; font-variant-numeric:tabular-nums; }
+  .card span { color:var(--muted); font-size:13px; }
+  .wrap { overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); white-space:nowrap; }
+  tr:last-child td { border-bottom:0; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  td.num, th.num { text-align:right; }
+  td.note { white-space:normal; min-width:280px; }
+  .spark { width:160px; height:36px; display:block; }
+  .spark path { fill:none; stroke:var(--accent); stroke-width:1.6; }
+  .spark circle { fill:var(--accent); }
+  .bad { color:var(--bad); }
+  .tag { display:inline-block; font-size:12px; padding:1px 7px; border-radius:999px; border:1px solid var(--line); margin-right:4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Support conversation quality</h1>
+  <div class="meta">Rubric <code>{{.RubricID}}</code> · judge <code>{{.JudgeModel}}</code> · <a href="/api/insights">JSON</a></div>
+
+  <div class="cards">
+    <div class="card"><b>{{.Evaluations}}</b><span>conversations judged</span></div>
+    <div class="card"><b>{{.Scored}}</b><span>scored</span></div>
+    <div class="card"><b>{{printf "%.0f%%" (mul100 .MeanScore)}}</b><span>mean conversation score</span></div>
+    {{range .Unscored}}<div class="card"><b class="bad">{{.N}}</b><span>{{.Outcome}}</span></div>{{end}}
+  </div>
+
+  <h2>Criteria</h2>
+  <div class="wrap"><table>
+    <tr><th>Criterion</th><th class="num">Pass rate</th><th class="num">Pass</th><th class="num">Fail</th><th class="num">N/A</th><th class="num">Discarded</th><th>Weekly trend</th></tr>
+    {{range .Criteria}}{{$t := index $.Report.Criteria .ID}}
+    <tr><td title="{{.Question}}">{{.Title}}</td><td class="num">{{pct $t}}</td><td class="num">{{$t.Pass}}</td><td class="num">{{$t.Fail}}</td><td class="num">{{$t.NotApplicable}}</td><td class="num">{{$t.Discarded}}</td><td>{{sparkline $.Weeks .ID}}</td></tr>
+    {{end}}
+  </table></div>
+
+  <h2>By channel</h2>
+  <div class="wrap"><table>
+    <tr><th>Channel</th>{{range .Criteria}}<th class="num">{{.Title}}</th>{{end}}</tr>
+    {{range $ch := .Channels}}<tr><td>{{$ch}}</td>{{range $.Criteria}}<td class="num">{{pct (index (index $.ByChannel $ch) .ID)}}</td>{{end}}</tr>{{end}}
+  </table></div>
+
+  <h2>By topic</h2>
+  <div class="wrap"><table>
+    <tr><th>Topic</th>{{range .Criteria}}<th class="num">{{.Title}}</th>{{end}}</tr>
+    {{range $tp := .Topics}}<tr><td>{{$tp}}</td>{{range $.Criteria}}<td class="num">{{pct (index (index $.ByTopic $tp) .ID)}}</td>{{end}}</tr>{{end}}
+  </table></div>
+
+  <h2>Worth a coaching conversation</h2>
+  <div class="wrap"><table>
+    <tr><th>Conversation</th><th>Date</th><th class="num">Score</th><th>Failed</th><th>Coaching note</th></tr>
+    {{range .Coaching}}<tr><td><code>{{.ConversationID}}</code></td><td>{{date .At}}</td><td class="num">{{printf "%.0f%%" (mul100 .Score)}}</td><td>{{range .Failed}}<span class="tag">{{.}}</span>{{end}}</td><td class="note">{{.Note}}</td></tr>{{end}}
+  </table></div>
+</main>
+</body>
+</html>

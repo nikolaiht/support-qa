@@ -69,7 +69,7 @@ func (p *Provider) Model() string { return p.model }
 // Complete implements llm.Provider.
 func (p *Provider) Complete(ctx context.Context, req llm.Request) (llm.Response, error) {
 	params := sdk.MessageNewParams{
-		Model:     sdk.Model(p.model),
+		Model:     p.model,
 		MaxTokens: req.MaxTokens,
 		System: []sdk.TextBlockParam{{
 			Text: req.System,
@@ -99,7 +99,7 @@ func (p *Provider) Complete(ctx context.Context, req llm.Request) (llm.Response,
 	}
 	resp := llm.Response{
 		Text:  text.String(),
-		Model: string(msg.Model),
+		Model: msg.Model,
 		Usage: llm.Usage{
 			InputTokens:     msg.Usage.InputTokens,
 			OutputTokens:    msg.Usage.OutputTokens,

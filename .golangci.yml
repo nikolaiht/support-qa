@@ -1,0 +1,44 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - revive
+    - unconvert
+    - usestdlibvars
+  exclusions:
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # File paths come from the operator's own flags.
+      - linters: [gosec]
+        text: "G304"
+      # Labels, reports and exports are repository files meant to be shared.
+      - linters: [gosec]
+        text: "G30[126]"
+        path: cmd/support-qa/
+      # Rubric guidance text mentions "policy" and "refund", not credentials.
+      - linters: [gosec]
+        text: "G101"
+        path: internal/rubric/
+  settings:
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/nikolaiht/support-qa

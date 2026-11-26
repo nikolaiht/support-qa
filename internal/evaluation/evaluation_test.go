@@ -11,10 +11,10 @@ func TestScore(t *testing.T) {
 	disc := func(v rubric.Verdict) Finding { return Finding{Verdict: v, Status: FindingDiscarded} }
 
 	tests := []struct {
-		name    string
-		ev      Evaluation
-		want    float64
-		wantOK  bool
+		name   string
+		ev     Evaluation
+		want   float64
+		wantOK bool
 	}{
 		{name: "all pass", ev: Evaluation{Outcome: OutcomeScored, Findings: []Finding{acc(rubric.Pass), acc(rubric.Pass)}}, want: 1, wantOK: true},
 		{name: "half", ev: Evaluation{Outcome: OutcomeScored, Findings: []Finding{acc(rubric.Pass), acc(rubric.Fail)}}, want: 0.5, wantOK: true},
