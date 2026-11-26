@@ -1,8 +1,10 @@
 services:
+  # Development database, without authentication: published on this machine
+  # only.
   mongo:
     image: mongo:8
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
     volumes:
       - mongo-data:/data/db
     healthcheck:
@@ -11,17 +13,15 @@ services:
       timeout: 5s
       retries: 10
 
+  # The dashboard with the committed results. Needs no database and no API
+  # key. For a dashboard on your own judge runs: make serve.
   dashboard:
     build: .
-    command: ["serve"]
+    command: ["serve", "-evaluations", "/reports/evaluations-v1.jsonl"]
     environment:
-      SUPPORT_QA_MONGO_URI: mongodb://mongo:27017
       SUPPORT_QA_LOG_FORMAT: json
     ports:
-      - "8080:8080"
-    depends_on:
-      mongo:
-        condition: service_healthy
+      - "127.0.0.1:8080:8080"
 
 volumes:
   mongo-data:

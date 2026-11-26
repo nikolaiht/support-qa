@@ -35,7 +35,8 @@ jobs:
       - name: offline end-to-end run with the stub provider
         run: |
           go run ./cmd/support-qa judge -provider stub -concurrency 8
-          go run ./cmd/support-qa report -provider stub
+          go run ./cmd/support-qa report -model stub -json > report.json
+          jq -e '.evaluations == 40 and .outcomes.scored == 40' report.json
         env:
           SUPPORT_QA_MONGO_URI: mongodb://localhost:27017
 
@@ -56,3 +57,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: build image
         run: docker build -t support-qa:ci .
+      - name: the image serves the committed results without a database
+        run: |
+          docker run -d -p 8080:8080 support-qa:ci serve -evaluations /reports/evaluations-v1.jsonl
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 1 -o insights.json http://localhost:8080/api/insights
+          jq -e '.evaluations == 40' insights.json

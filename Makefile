@@ -1,4 +1,4 @@
-.PHONY: build test test-mongo lint up down judge judge-stub label calibrate calibrate-human report serve
+.PHONY: build test test-mongo lint up down demo judge judge-stub label calibrate calibrate-human report serve export
 
 LABELER ?= nikolai
 
@@ -8,6 +8,17 @@ LABELER ?= nikolai
 -include .env
 export
 
+# report, serve, calibrate and export read MongoDB by default. With
+# EVALUATIONS=<file> they read a JSONL export instead and need no database:
+#   make report EVALUATIONS=reports/evaluations-v1.jsonl
+ifdef EVALUATIONS
+SOURCE := -evaluations $(EVALUATIONS)
+DB :=
+else
+SOURCE :=
+DB := up
+endif
+
 build:
 	go build -o bin/support-qa ./cmd/support-qa
 
@@ -15,7 +26,7 @@ test:
 	go vet ./...
 	go test -race ./...
 
-# Runs the MongoDB store contract tests against the compose database.
+# Runs the store contract tests against the compose database as well.
 test-mongo: up
 	SUPPORT_QA_TEST_MONGO_URI=mongodb://localhost:27017 go test -race -count=1 ./internal/store/...
 
@@ -28,26 +39,37 @@ up:
 down:
 	docker compose down
 
+# The dashboard with the committed results. Needs only Go: no API key, no
+# database.
+demo:
+	go run ./cmd/support-qa serve -evaluations reports/evaluations-v1.jsonl
+
 judge: up
 	go run ./cmd/support-qa judge $(ARGS)
 
+# The whole pipeline with the offline stub provider. Its results are stored
+# under the model name "stub". Read them with: make report ARGS="-model stub"
 judge-stub: up
-	go run ./cmd/support-qa judge -provider stub
+	go run ./cmd/support-qa judge -provider stub $(ARGS)
 
 label:
 	go run ./cmd/support-qa label -labeler $(LABELER)
 
 # Reference labels: the verdicts each synthetic conversation was written to have.
-calibrate: up
-	go run ./cmd/support-qa calibrate -labels data/reference/design-intent.jsonl \
-		-source "intended verdicts from the synthetic dataset design" -out reports/calibration-v1.md
+calibrate: $(DB)
+	go run ./cmd/support-qa calibrate $(SOURCE) -labels data/reference/design-intent.jsonl \
+		-source "intended verdicts from the synthetic dataset design" -out reports/calibration-v1.md $(ARGS)
 
 # The same report against your own blind labels from 'make label'.
-calibrate-human: up
-	go run ./cmd/support-qa calibrate -labels data/labels/$(LABELER).jsonl -out reports/calibration-v1-$(LABELER).md
+calibrate-human: $(DB)
+	go run ./cmd/support-qa calibrate $(SOURCE) -labels data/labels/$(LABELER).jsonl -out reports/calibration-v1-$(LABELER).md $(ARGS)
 
-report: up
-	go run ./cmd/support-qa report
+report: $(DB)
+	go run ./cmd/support-qa report $(SOURCE) $(ARGS)
 
-serve: up
-	go run ./cmd/support-qa serve
+serve: $(DB)
+	go run ./cmd/support-qa serve $(SOURCE) $(ARGS)
+
+# Writes the evaluations that reports/ publishes.
+export: $(DB)
+	go run ./cmd/support-qa export $(SOURCE) -out reports/evaluations-v1.jsonl $(ARGS)
