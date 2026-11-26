@@ -33,6 +33,8 @@ type Usage struct {
 	InputTokens     int64 `json:"input_tokens" bson:"input_tokens"`
 	OutputTokens    int64 `json:"output_tokens" bson:"output_tokens"`
 	CacheReadTokens int64 `json:"cache_read_tokens" bson:"cache_read_tokens"`
+	// CacheWriteTokens were written to the prompt cache on this call.
+	CacheWriteTokens int64 `json:"cache_write_tokens" bson:"cache_write_tokens"`
 }
 
 // Response is the model's raw answer.

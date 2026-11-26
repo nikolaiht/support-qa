@@ -145,6 +145,32 @@ func TestEvaluate(t *testing.T) {
 			wantDiscarded: map[string]string{"tone": evaluation.DiscardQuoteTooShort},
 		},
 		{
+			name: "short verbatim quote next to a strong one is ignored, not fatal",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
+					f["resolution"] = finding{"pass", "x", []map[string]any{
+						{"turn": 3, "quote": "I've refunded the delivery fee"},
+						{"turn": 2, "quote": "A-48213."},
+					}}
+				})), StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome:   evaluation.OutcomeScored,
+			wantDiscarded: map[string]string{"resolution": ""},
+		},
+		{
+			name: "short quote that is not verbatim still discards",
+			resp: func(t *testing.T) (llm.Response, error) {
+				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
+					f["resolution"] = finding{"pass", "x", []map[string]any{
+						{"turn": 3, "quote": "I've refunded the delivery fee"},
+						{"turn": 2, "quote": "nope"},
+					}}
+				})), StopReason: llm.StopComplete}, nil
+			},
+			wantOutcome:   evaluation.OutcomeScored,
+			wantDiscarded: map[string]string{"resolution": evaluation.DiscardQuoteNotFound},
+		},
+		{
 			name: "not_applicable needs no evidence",
 			resp: func(t *testing.T) (llm.Response, error) {
 				return llm.Response{Text: answer(t, with(func(f map[string]finding) {
@@ -242,6 +268,15 @@ func TestEvaluate(t *testing.T) {
 			}
 			if !strings.Contains(got.OutcomeDetail, tt.wantDetail) {
 				t.Fatalf("detail = %q, want containing %q", got.OutcomeDetail, tt.wantDetail)
+			}
+			if tt.wantOutcome == evaluation.OutcomeInvalidResponse && got.RawResponse == "" {
+				t.Fatal("raw response not kept for an invalid answer")
+			}
+			if tt.name == "short verbatim quote next to a strong one is ignored, not fatal" {
+				f, _ := got.Finding("resolution")
+				if len(f.Evidence) != 1 || len(f.IgnoredEvidence) != 1 || f.IgnoredEvidence[0].Quote != "A-48213." {
+					t.Fatalf("evidence not split into strong and ignored: %+v", f)
+				}
 			}
 			if got.Outcome != evaluation.OutcomeScored {
 				if len(got.Findings) != 0 {

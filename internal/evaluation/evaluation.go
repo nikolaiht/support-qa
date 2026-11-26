@@ -50,12 +50,14 @@ type Evidence struct {
 
 // Finding is the judge's verdict on one criterion.
 type Finding struct {
-	CriterionID   string         `json:"criterion_id" bson:"criterion_id"`
-	Verdict       rubric.Verdict `json:"verdict" bson:"verdict"`
-	Rationale     string         `json:"rationale" bson:"rationale"`
-	Evidence      []Evidence     `json:"evidence" bson:"evidence"`
-	Status        FindingStatus  `json:"status" bson:"status"`
-	DiscardReason string         `json:"discard_reason,omitempty" bson:"discard_reason,omitempty"`
+	CriterionID string         `json:"criterion_id" bson:"criterion_id"`
+	Verdict     rubric.Verdict `json:"verdict" bson:"verdict"`
+	Rationale   string         `json:"rationale" bson:"rationale"`
+	Evidence    []Evidence     `json:"evidence" bson:"evidence"`
+	// IgnoredEvidence holds verbatim quotes too short to prove anything.
+	IgnoredEvidence []Evidence    `json:"ignored_evidence,omitempty" bson:"ignored_evidence,omitempty"`
+	Status          FindingStatus `json:"status" bson:"status"`
+	DiscardReason   string        `json:"discard_reason,omitempty" bson:"discard_reason,omitempty"`
 }
 
 // Counts returns true for findings that may enter scores.
@@ -78,6 +80,9 @@ type Evaluation struct {
 	OutcomeDetail string    `json:"outcome_detail,omitempty" bson:"outcome_detail,omitempty"`
 	Findings      []Finding `json:"findings,omitempty" bson:"findings,omitempty"`
 	CoachingNote  string    `json:"coaching_note,omitempty" bson:"coaching_note,omitempty"`
+	// RawResponse is the model's answer as received, kept for debugging
+	// invalid responses and auditing verdicts.
+	RawResponse string `json:"raw_response,omitempty" bson:"raw_response,omitempty"`
 
 	Usage       llm.Usage `json:"usage" bson:"usage"`
 	LatencyMS   int64     `json:"latency_ms" bson:"latency_ms"`

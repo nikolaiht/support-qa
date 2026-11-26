@@ -16,6 +16,10 @@ import (
 	"github.com/nikolaiht/support-qa/internal/rubric"
 )
 
+// maxRawResponse bounds the stored raw answer (in runes); a valid answer is
+// a few thousand characters, so this only trims runaway output.
+const maxRawResponse = 32000
+
 // Options tune a Judge.
 type Options struct {
 	// CallTimeout bounds one judgement, including SDK retries.
@@ -101,6 +105,7 @@ func (j *Judge) Evaluate(ctx context.Context, c conversation.Conversation) (eval
 		return ev, nil
 	}
 	ev.Usage = resp.Usage
+	ev.RawResponse = truncate(resp.Text, maxRawResponse)
 
 	switch resp.StopReason {
 	case llm.StopRefused:

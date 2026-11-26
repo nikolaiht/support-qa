@@ -29,7 +29,7 @@ down:
 	docker compose down
 
 judge: up
-	go run ./cmd/support-qa judge
+	go run ./cmd/support-qa judge $(ARGS)
 
 judge-stub: up
 	go run ./cmd/support-qa judge -provider stub

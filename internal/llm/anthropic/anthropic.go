@@ -101,9 +101,10 @@ func (p *Provider) Complete(ctx context.Context, req llm.Request) (llm.Response,
 		Text:  text.String(),
 		Model: msg.Model,
 		Usage: llm.Usage{
-			InputTokens:     msg.Usage.InputTokens,
-			OutputTokens:    msg.Usage.OutputTokens,
-			CacheReadTokens: msg.Usage.CacheReadInputTokens,
+			InputTokens:      msg.Usage.InputTokens,
+			OutputTokens:     msg.Usage.OutputTokens,
+			CacheReadTokens:  msg.Usage.CacheReadInputTokens,
+			CacheWriteTokens: msg.Usage.CacheCreationInputTokens,
 		},
 	}
 	switch msg.StopReason {

@@ -100,7 +100,7 @@ func Markdown(res Result, meta ReportMeta, r rubric.Rubric) string {
 	a, ok := res.Overall.Agreement()
 	w("| **all criteria** | %d | %s | %s | %d |\n\n", res.Overall.N(), pct(a, ok), kappa(res.Overall), discarded)
 	if res.ScorePairs > 0 {
-		w("Conversation score (share of applicable criteria passed): mean absolute difference between human and judge is %.2f over %d conversations.\n\n", res.ScoreMAE, res.ScorePairs)
+		w("Conversation score (share of applicable criteria passed): mean absolute difference between reference and judge is %.2f over %d conversations.\n\n", res.ScoreMAE, res.ScorePairs)
 	}
 
 	w("## Confusion matrices\n\nRows are the reference verdict, columns the judge verdict.\n\n")

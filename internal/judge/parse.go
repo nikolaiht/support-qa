@@ -108,20 +108,28 @@ func parseResponse(text string, r rubric.Rubric) ([]evaluation.Finding, string, 
 // can be found in almost any conversation and proves nothing.
 const minQuoteWords = 2
 
-// verifyEvidence accepts a finding only if every quote appears verbatim in
-// the cited turn, from an allowed speaker. Pass and fail verdicts need at
-// least one quote; not_applicable needs none, but any quote it gives is
-// checked too. A finding that fails is kept, marked discarded, and excluded
-// from scores, so the failure stays visible.
+// verifyEvidence checks every quote against the transcript. There are two
+// kinds of bad evidence, handled differently:
+//
+//   - Integrity failures (the quote is not verbatim in the cited turn, the
+//     turn does not exist, or the speaker is not allowed) discard the whole
+//     finding: the rationale was built on something the conversation does
+//     not say.
+//   - Weak quotes (verbatim, but shorter than minQuoteWords, such as a
+//     customer's "no") prove nothing on their own. They are set aside in
+//     IgnoredEvidence and the finding stands on its remaining quotes.
+//
+// Pass and fail verdicts need at least one strong quote; not_applicable
+// needs none. A discarded finding is kept with its reason and excluded from
+// scores, so the failure stays visible.
 func verifyEvidence(f evaluation.Finding, c rubric.Criterion, conv conversation.Conversation) evaluation.Finding {
 	discard := func(reason string) evaluation.Finding {
 		f.Status = evaluation.FindingDiscarded
 		f.DiscardReason = reason
 		return f
 	}
-	if f.Verdict != rubric.NotApplicable && len(f.Evidence) == 0 {
-		return discard(evaluation.DiscardNoEvidence)
-	}
+	strong := make([]evaluation.Evidence, 0, len(f.Evidence))
+	var weak []evaluation.Evidence
 	for _, e := range f.Evidence {
 		if e.Turn < 0 || e.Turn >= len(conv.Turns) {
 			return discard(evaluation.DiscardTurnOutOfRange)
@@ -131,12 +139,21 @@ func verifyEvidence(f evaluation.Finding, c rubric.Criterion, conv conversation.
 			return discard(evaluation.DiscardWrongSpeaker)
 		}
 		quote := normalize(e.Quote)
-		if len(strings.Fields(quote)) < minQuoteWords {
-			return discard(evaluation.DiscardQuoteTooShort)
-		}
-		if !strings.Contains(normalize(turn.Text), quote) {
+		if quote == "" || !strings.Contains(normalize(turn.Text), quote) {
 			return discard(evaluation.DiscardQuoteNotFound)
 		}
+		if len(strings.Fields(quote)) < minQuoteWords {
+			weak = append(weak, e)
+			continue
+		}
+		strong = append(strong, e)
+	}
+	f.Evidence, f.IgnoredEvidence = strong, weak
+	if f.Verdict != rubric.NotApplicable && len(strong) == 0 {
+		if len(weak) > 0 {
+			return discard(evaluation.DiscardQuoteTooShort)
+		}
+		return discard(evaluation.DiscardNoEvidence)
 	}
 	f.Status = evaluation.FindingAccepted
 	return f

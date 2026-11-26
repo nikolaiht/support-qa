@@ -143,6 +143,7 @@ func Run(ctx context.Context, cfg Config, convs []conversation.Conversation, e E
 			"conversation", r.conv.ID, "outcome", r.ev.Outcome,
 			"latency_ms", r.ev.LatencyMS,
 			"input_tokens", r.ev.Usage.InputTokens, "output_tokens", r.ev.Usage.OutputTokens,
+			"cache_read_tokens", r.ev.Usage.CacheReadTokens, "cache_write_tokens", r.ev.Usage.CacheWriteTokens,
 		}
 		if s, ok := r.ev.Score(); ok {
 			attrs = append(attrs, "score", fmt.Sprintf("%.2f", s))

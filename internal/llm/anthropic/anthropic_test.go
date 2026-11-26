@@ -24,9 +24,10 @@ func messageBody(stopReason, text string, extra map[string]any) map[string]any {
 		"stop_sequence": nil,
 		"content":       []map[string]any{{"type": "text", "text": text}},
 		"usage": map[string]any{
-			"input_tokens":            1200,
-			"output_tokens":           300,
-			"cache_read_input_tokens": 1000,
+			"input_tokens":                1200,
+			"output_tokens":               300,
+			"cache_read_input_tokens":     1000,
+			"cache_creation_input_tokens": 0,
 		},
 	}
 	for k, v := range extra {
