@@ -1,8 +1,10 @@
 # support-qa
 
-![A judged support conversation: the transcript with the judge's evidence highlighted, and beside it a verdict and a reason for each question](docs/screenshot.png)
+[![A judged support conversation: the transcript with the judge's evidence highlighted, and beside it a verdict and a reason for each question](docs/screenshot.png)](https://support-qa-virid.vercel.app/conversations/conv-001)
 
 One support conversation, as the judge reviewed it. The highlighted words are the quotes it gave as evidence: green where the agent passed a question, red where they failed one. Beside the transcript are the verdict and the reason for each question, and a note to the agent.
+
+**Live demo: [support-qa-virid.vercel.app](https://support-qa-virid.vercel.app)**
 
 [![ci](https://github.com/nikolaiht/support-qa/actions/workflows/ci.yml/badge.svg)](https://github.com/nikolaiht/support-qa/actions/workflows/ci.yml)
 
@@ -25,7 +27,7 @@ conversations.jsonl ──► worker pool ──► judge ──► Claude (stru
 
 ## See it without an API key
 
-The judged results are committed and built into the demo server, so nothing has to be paid for or set up to look at them:
+The [live demo](https://support-qa-virid.vercel.app) is the Go service in this repository (`cmd/server`), deployed from `main`. The judged results are committed and built into it, so nothing has to be paid for or set up to run it yourself either:
 
 ```bash
 make demo                                             # dashboard on http://localhost:8080; needs only Go
