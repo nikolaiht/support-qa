@@ -227,11 +227,10 @@ func verifyEvidence(f evaluation.Finding, c rubric.Criterion, conv conversation.
 		if c.EvidenceFrom != "" && turn.Speaker != c.EvidenceFrom {
 			return discard(evaluation.DiscardWrongSpeaker)
 		}
-		quote := normalize(e.Quote)
-		if quote == "" || !containsWords(normalize(turn.Text), quote) {
+		if _, _, ok := Locate(turn.Text, e.Quote); !ok {
 			return discard(evaluation.DiscardQuoteNotFound)
 		}
-		if len(strings.Fields(quote)) < minQuoteWords {
+		if len(strings.Fields(e.Quote)) < minQuoteWords {
 			weak = append(weak, e)
 			continue
 		}
@@ -248,23 +247,33 @@ func verifyEvidence(f evaluation.Finding, c rubric.Criterion, conv conversation.
 	return f
 }
 
-// containsWords reports whether quote occurs in text starting and ending at
-// word boundaries, so "able to offer a refund" does not match inside
-// "unable to offer a refund". Every occurrence is tried.
-func containsWords(text, quote string) bool {
-	for from := 0; from <= len(text)-len(quote); {
-		i := strings.Index(text[from:], quote)
-		if i < 0 {
-			return false
-		}
-		start, end := from+i, from+i+len(quote)
-		if boundaryBefore(text, start, quote) && boundaryAfter(text, end, quote) {
-			return true
-		}
-		_, size := utf8.DecodeRuneInString(text[start:])
-		from = start + size
+// Locate finds quote in the text of a turn and returns the byte range it
+// covers there. It is the one definition of "verbatim" that both evidence
+// verification and the dashboard's highlighting use.
+//
+// The match ignores differences a model cannot see or control: runs of
+// whitespace, and typographic quote and dash characters. It is case- and
+// punctuation-sensitive otherwise. It must start and end at word
+// boundaries, so "able to offer a refund" is not found inside "unable to
+// offer a refund". Every occurrence is tried.
+func Locate(text, quote string) (start, end int, ok bool) {
+	t, q := normalize(text), normalize(quote)
+	if len(q.text) == 0 {
+		return 0, 0, false
 	}
-	return false
+	for from := 0; from <= len(t.text)-len(q.text); {
+		i := strings.Index(t.text[from:], q.text)
+		if i < 0 {
+			return 0, 0, false
+		}
+		s, e := from+i, from+i+len(q.text)
+		if boundaryBefore(t.text, s, q.text) && boundaryAfter(t.text, e, q.text) {
+			return t.starts[s], t.ends[e-1], true
+		}
+		_, size := utf8.DecodeRuneInString(t.text[s:])
+		from = s + size
+	}
+	return 0, 0, false
 }
 
 // A quote that itself starts (ends) with punctuation is already anchored;
@@ -289,18 +298,53 @@ func boundaryAfter(text string, end int, quote string) bool {
 
 func isWordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
 
-// normalize makes the verbatim check robust to differences a model cannot
-// see or control: runs of whitespace and typographic quote characters. It is
-// deliberately case- and punctuation-sensitive otherwise.
-func normalize(s string) string {
-	s = typographic.Replace(s)
-	return strings.Join(strings.Fields(s), " ")
+// normalized is a string in the form quotes are compared in, with the byte
+// range in the original that each of its bytes came from.
+type normalized struct {
+	text         string
+	starts, ends []int
 }
 
-var typographic = strings.NewReplacer(
-	"‘", "'", "’", "'", "“", `"`, "”", `"`,
-	" ", " ", "–", "-", "—", "-",
-)
+// typographic maps the characters a model tends to swap for their plain
+// forms. Nothing else is folded.
+var typographic = map[rune]rune{
+	'‘': '\'', '’': '\'', '“': '"', '”': '"', '–': '-', '—': '-',
+}
+
+// normalize trims s, collapses every run of whitespace (non-breaking spaces
+// included) to one space, and replaces typographic quotes and dashes.
+func normalize(s string) normalized {
+	var (
+		n     normalized
+		b     strings.Builder
+		space bool // a whitespace run is pending
+	)
+	for i, r := range s {
+		size := utf8.RuneLen(r)
+		if r == utf8.RuneError {
+			_, size = utf8.DecodeRuneInString(s[i:])
+		}
+		if unicode.IsSpace(r) {
+			space = b.Len() > 0 // leading whitespace is dropped
+			continue
+		}
+		if space {
+			// The space stands for the whole run that ended just before r.
+			b.WriteByte(' ')
+			n.starts, n.ends = append(n.starts, n.ends[len(n.ends)-1]), append(n.ends, i)
+			space = false
+		}
+		if plain, ok := typographic[r]; ok {
+			r = plain
+		}
+		written, _ := b.WriteRune(r) // strings.Builder never fails
+		for range written {
+			n.starts, n.ends = append(n.starts, i), append(n.ends, i+size)
+		}
+	}
+	n.text = b.String()
+	return n
+}
 
 // truncate keeps stored error details bounded.
 func truncate(s string, n int) string {
