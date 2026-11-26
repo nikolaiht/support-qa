@@ -2,6 +2,12 @@
 
 LABELER ?= nikolai
 
+# Local settings and secrets (ANTHROPIC_API_KEY) live in .env, which git
+# ignores. Copy .env.example to .env to start. Values in .env win over
+# variables set in the shell.
+-include .env
+export
+
 build:
 	go build -o bin/support-qa ./cmd/support-qa
 
@@ -22,11 +28,8 @@ up:
 down:
 	docker compose down
 
-# The API key comes from the environment, or else from the macOS Keychain
-# item created with: security add-generic-password -a "$$USER" -s support-qa-anthropic -w
 judge: up
-	@ANTHROPIC_API_KEY="$${ANTHROPIC_API_KEY:-$$(security find-generic-password -s support-qa-anthropic -w 2>/dev/null)}" \
-		go run ./cmd/support-qa judge
+	go run ./cmd/support-qa judge
 
 judge-stub: up
 	go run ./cmd/support-qa judge -provider stub
