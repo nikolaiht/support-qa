@@ -34,7 +34,7 @@ type Lister interface {
 	List(ctx context.Context, f store.Filter) ([]evaluation.Evaluation, error)
 }
 
-// Server renders insights for one rubric and judge model.
+// Server renders insights for one judge's evaluations.
 type Server struct {
 	Store  Lister
 	Rubric rubric.Rubric
@@ -58,11 +58,11 @@ func (s *Server) report(ctx context.Context) (insights.Report, error) {
 	if err != nil {
 		return insights.Report{}, err
 	}
-	return insights.Build(evs, s.Rubric, 8), nil
+	return insights.Build(evs, 8), nil
 }
 
 type view struct {
-	insights.Report
+	Report   insights.Report
 	Judge    evaluation.Judge
 	Criteria []rubric.Criterion
 	Channels []string

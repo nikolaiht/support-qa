@@ -4,7 +4,9 @@
 package insights
 
 import (
-	"sort"
+	"cmp"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/nikolaiht/support-qa/internal/evaluation"
@@ -63,7 +65,7 @@ type Coaching struct {
 	Note           string    `json:"note"`
 }
 
-// Report is the full set of insights for one rubric and judge model.
+// Report is the full set of insights for one judge's evaluations.
 type Report struct {
 	Evaluations int                         `json:"evaluations"`
 	Outcomes    map[evaluation.Outcome]int  `json:"outcomes"`
@@ -73,19 +75,17 @@ type Report struct {
 	ByTopic     map[string]map[string]Tally `json:"by_topic"`
 	Weeks       []Week                      `json:"weeks"`
 	Coaching    []Coaching                  `json:"coaching"`
-	Rubric      rubric.Rubric               `json:"-"`
 }
 
-// Build aggregates evaluations judged against r. coachingLimit caps the
-// number of low-scoring conversations returned.
-func Build(evs []evaluation.Evaluation, r rubric.Rubric, coachingLimit int) Report {
+// Build aggregates one judge's evaluations. coachingLimit caps the number of
+// low-scoring conversations returned.
+func Build(evs []evaluation.Evaluation, coachingLimit int) Report {
 	rep := Report{
 		Evaluations: len(evs),
 		Outcomes:    map[evaluation.Outcome]int{},
 		Criteria:    map[string]Tally{},
 		ByChannel:   map[string]map[string]Tally{},
 		ByTopic:     map[string]map[string]Tally{},
-		Rubric:      r,
 	}
 	weeks := map[time.Time]*Week{}
 	var scoreSum float64
@@ -130,12 +130,10 @@ func Build(evs []evaluation.Evaluation, r rubric.Rubric, coachingLimit int) Repo
 	for _, w := range weeks {
 		rep.Weeks = append(rep.Weeks, *w)
 	}
-	sort.Slice(rep.Weeks, func(i, j int) bool { return rep.Weeks[i].Start.Before(rep.Weeks[j].Start) })
-	sort.SliceStable(rep.Coaching, func(i, j int) bool {
-		if rep.Coaching[i].Score != rep.Coaching[j].Score {
-			return rep.Coaching[i].Score < rep.Coaching[j].Score
-		}
-		return rep.Coaching[i].At.After(rep.Coaching[j].At)
+	slices.SortFunc(rep.Weeks, func(a, b Week) int { return a.Start.Compare(b.Start) })
+	// Lowest score first; among equals, the most recent conversation first.
+	slices.SortStableFunc(rep.Coaching, func(a, b Coaching) int {
+		return cmp.Or(cmp.Compare(a.Score, b.Score), b.At.Compare(a.At))
 	})
 	if coachingLimit >= 0 && len(rep.Coaching) > coachingLimit {
 		rep.Coaching = rep.Coaching[:coachingLimit]
@@ -166,10 +164,5 @@ func WeekStart(t time.Time) time.Time {
 
 // SortedKeys returns map keys in order, for stable rendering.
 func SortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	return slices.Sorted(maps.Keys(m))
 }

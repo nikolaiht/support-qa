@@ -27,6 +27,8 @@ Every rubric has a content fingerprint, and a test pins it. Editing v1 fails CI,
 
 Each evaluation records its judge: rubric id, prompt id, model and settings (effort, output limit). The judge is part of the evaluation key, and every report reads exactly one judge. Changing the prompt, the model or the effort level starts a new series of evaluations and never blends into the old one. Comparing two judges, for example a lower effort level, means running both and calibrating both.
 
+The read commands (`report`, `serve`, `calibrate`, `export`) take the judge from the stored data, for the rubric and prompt of the running build. With one judge they need no flags. With several they use the judge that `support-qa judge` runs by default, and `-model`, `-settings` or `-prompt` picks another. A choice that matches nothing, or that leaves several judges, is an error that lists what is stored.
+
 Alternative considered: the rubric in a database, editable by support leads. That gives faster iteration, but scores could change meaning without review, and nothing ties a stored score to the text it was judged against. That fits a later stage, once there is a review workflow in place.
 
 ### One structured call per conversation
@@ -52,7 +54,7 @@ Structured outputs reduce malformed answers, but the judge validates everything 
 
 Only `scored` evaluations enter scores. The rest are counted on the dashboard and retried on the next run.
 
-Validation is strict where `encoding/json` is lenient: a criterion answered twice (duplicate keys) and data after the JSON object both make the answer invalid.
+Validation is strict where decoding into Go structs is lenient. `encoding/json` keeps the last of two equal keys and matches field names regardless of case, so it would accept an answer that gives a criterion, or a verdict, twice. The judge reads the answer one object at a time and compares keys exactly: a repeated key, a key outside the schema (`Verdict` next to `verdict` included) and data after the JSON object all make the answer invalid.
 
 Provider errors come in two kinds. Transient ones (overload, timeouts, 5xx after the SDK's retries) are a `provider_error` outcome for that conversation. Permanent ones (a bad key, an invalid request or setting) would fail every conversation the same way. They stop the run, and the command exits non-zero.
 
@@ -77,21 +79,26 @@ Each HTTP attempt has its own, shorter deadline, so a stalled connection is retr
 
 On SIGINT or SIGTERM the dispatcher stops handing out work at once. In-flight calls get a grace period to finish. Results are saved on their own deadline, detached from the shutdown, because the call has been paid for. After the grace period the remaining calls are cancelled, and a cancelled call is not recorded as a failure, so the next run picks it up. A second signal exits immediately.
 
-Runs are idempotent. The key is conversation and judge, and writes are upserts. Conversations that already have a scored evaluation are skipped, found with one query. `-force` re-judges them, but never replaces a scored result with an unscored one, so a re-run during an API outage cannot wipe the data.
+Runs are idempotent. The key is conversation and judge, and writes are upserts. Conversations that already have a scored evaluation are skipped, found with one query. `-force` re-judges them. A scored result is never replaced by an unscored one, so a re-run during an API outage cannot wipe the data. The store enforces that rule in the write itself (in MongoDB, a conditional upsert), so two runs at the same time cannot undo each other.
 
 ### Interfaces at the seams
 
-The judge depends on a two-method `llm.Provider` interface, not on the SDK. Tests use a scripted fake that also records peak concurrency. An offline `stub` provider lets anyone run the whole pipeline without an API key, under its own model name so stub results never mix with real ones. Consumers declare the interfaces they need (`pipeline.Store`, `pipeline.Evaluator`, `web.Lister`). MongoDB and an in-memory store both satisfy them. Both pass the same contract test, a full round trip compared with `reflect.DeepEqual`, and CI runs it against a real MongoDB service container.
+The judge depends on the three-method `llm.Provider` interface (`Complete`, `Model`, `Settings`), not on the SDK. Tests use a scripted fake that also records peak concurrency. An offline `stub` provider lets anyone run the whole pipeline without an API key, under its own model name so stub results never mix with real ones.
+
+The pipeline and the dashboard declare the interfaces they need (`pipeline.Store`, `pipeline.Evaluator`, `web.Lister`). `store.Store` is the full contract, and MongoDB and an in-memory store both pass the same contract test: a round trip compared with `reflect.DeepEqual`, the replace rule above, and the judge listing. CI runs it against a real MongoDB service container. The in-memory store also serves a JSONL export, so the read commands and the dashboard work on published results without a database.
 
 ### Storage
 
-MongoDB holds one document per evaluation, which suits the nested findings and evidence. Indexes cover the report query (rubric, model, conversation time), operational queries (outcome, evaluation time) and lookup by conversation. Aggregation happens in Go (`internal/insights`), which keeps it table-testable. At higher volume, the weekly per-criterion aggregation moves into a MongoDB aggregation pipeline behind the same interface.
+MongoDB holds one document per evaluation, which suits the nested findings and evidence. One index covers the reads the code makes: a judge's evaluations in conversation order. Lookups by key use the `_id` index. More indexes come with the queries that need them.
+
+Aggregation happens in Go (`internal/insights`), which keeps it table-testable. Reads load whole documents, the raw model answer included. At higher volume, a projection comes first, and then the weekly per-criterion aggregation moves into a MongoDB aggregation pipeline behind the same interface.
 
 ### Calibration before trust
 
 `support-qa label` is a blind labeling session: it shows the transcript and the rubric, never the judge's output or the dataset's design notes. Labels are stored as JSONL in the repository, tied to the rubric version. `support-qa calibrate` compares them with the stored evaluations and reports, per criterion:
 
-- raw agreement and Cohen's kappa, which corrects for chance agreement and matters here because some criteria are mostly `pass`;
+- raw agreement as a count, with a 95% Wilson score interval that shows how much a sample of that size can tell;
+- Cohen's kappa, which corrects for chance agreement and matters here because some criteria are mostly `pass`;
 - a confusion matrix (human against judge);
 - discarded findings and conversations that were not scored, so coverage gaps are visible;
 - every disagreement with the judge's rationale and evidence, for review.

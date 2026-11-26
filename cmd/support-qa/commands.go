@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -35,21 +38,27 @@ func envOr(key, def string) string {
 	return def
 }
 
-// storeFlags select the MongoDB database.
-type storeFlags struct{ uri, db string }
-
-func (s *storeFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&s.uri, "mongo-uri", envOr("SUPPORT_QA_MONGO_URI", "mongodb://localhost:27017"), "MongoDB connection string (env SUPPORT_QA_MONGO_URI)")
-	fs.StringVar(&s.db, "db", envOr("SUPPORT_QA_DB", "support_qa"), "MongoDB database (env SUPPORT_QA_DB)")
+func newFlagSet(name string, std stdio) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(std.err)
+	return fs
 }
 
-func (s *storeFlags) open(ctx context.Context) (store.Store, error) {
-	return store.OpenMongo(ctx, s.uri, s.db)
+// mongoFlags select the MongoDB database.
+type mongoFlags struct{ uri, db string }
+
+func (m *mongoFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&m.uri, "mongo-uri", envOr("SUPPORT_QA_MONGO_URI", "mongodb://localhost:27017"), "MongoDB connection string (env SUPPORT_QA_MONGO_URI)")
+	fs.StringVar(&m.db, "db", envOr("SUPPORT_QA_DB", "support_qa"), "MongoDB database (env SUPPORT_QA_DB)")
 }
 
-// judgeFlags identify the judge whose evaluations a command writes or
-// reads. Every setting that changes answers is part of the judge's identity,
-// so a report never mixes evaluations from different settings.
+func (m *mongoFlags) open(ctx context.Context) (*store.MongoStore, error) {
+	return store.OpenMongo(ctx, m.uri, m.db)
+}
+
+// judgeFlags configure the judge that 'support-qa judge' runs. Every setting
+// that changes answers becomes part of the judge's identity, which is stored
+// with each evaluation.
 type judgeFlags struct {
 	provider       string
 	model          string
@@ -68,8 +77,7 @@ func (j *judgeFlags) register(fs *flag.FlagSet) {
 	fs.DurationVar(&j.attemptTimeout, "attempt-timeout", 90*time.Second, "time limit for one HTTP attempt; must be shorter than -call-timeout so a stalled attempt is retried")
 }
 
-// build returns the configured judge. It does not contact the provider, so
-// read-only commands use it to compute the judge identity without a key.
+// build returns the configured judge without contacting the provider.
 func (j *judgeFlags) build() (*judge.Judge, error) {
 	if j.maxTokens <= 0 {
 		return nil, errors.New("-max-tokens must be positive")
@@ -98,13 +106,144 @@ func (j *judgeFlags) build() (*judge.Judge, error) {
 	return judge.New(p, rubric.Current, judge.Options{CallTimeout: j.callTimeout, MaxTokens: j.maxTokens}), nil
 }
 
-// identity is the judge a read-only command reports on.
-func (j *judgeFlags) identity() (evaluation.Judge, error) {
-	jd, err := j.build()
+// defaultJudge is the identity of the judge that 'support-qa judge' runs when
+// given no flags.
+func defaultJudge() (evaluation.Judge, error) {
+	var jf judgeFlags
+	jf.register(flag.NewFlagSet("judge", flag.ContinueOnError))
+	j, err := jf.build()
 	if err != nil {
 		return evaluation.Judge{}, err
 	}
-	return jd.Identity(), nil
+	return j.Identity(), nil
+}
+
+// readFlags select what a read-only command reports on: where the
+// evaluations are, and which judge produced them.
+//
+// A report never mixes judges. It covers the rubric and, unless -prompt says
+// otherwise, the prompt of this build, and takes the judge from the stored
+// data: the only one there is, or the default judge when there are several.
+// The flags choose another. A choice that matches no evaluations, or leaves
+// several judges, is an error that lists what the store holds.
+type readFlags struct {
+	mongoFlags
+	file                    string
+	model, settings, prompt string
+}
+
+func (r *readFlags) register(fs *flag.FlagSet) {
+	r.mongoFlags.register(fs)
+	fs.StringVar(&r.file, "evaluations", "", "read evaluations from this JSONL export instead of MongoDB")
+	fs.StringVar(&r.model, "model", "", "judge model to report on (default: the only one stored, or the judge's default model)")
+	fs.StringVar(&r.settings, "settings", "", `judge settings to report on, for example "effort=high max_tokens=16000" (default: as for -model)`)
+	fs.StringVar(&r.prompt, "prompt", "", "prompt id to report on (default: the prompt of this build)")
+}
+
+// open returns the store to read from: MongoDB, or a JSONL export loaded
+// into memory.
+func (r *readFlags) open(ctx context.Context) (store.Store, error) {
+	if r.file == "" {
+		st, err := r.mongoFlags.open(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
+	}
+	f, err := os.Open(r.file)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	evs, err := evaluation.ReadJSONL(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", r.file, err)
+	}
+	st := store.NewMemory()
+	for _, ev := range evs {
+		if _, err := st.Save(ctx, ev); err != nil {
+			return nil, err
+		}
+	}
+	return st, nil
+}
+
+// judge returns the one judge to report on. See readFlags for the rule.
+func (r *readFlags) judge(ctx context.Context, st store.Store) (evaluation.Judge, error) {
+	def, err := defaultJudge()
+	if err != nil {
+		return evaluation.Judge{}, err
+	}
+	want := evaluation.Judge{RubricID: def.RubricID, PromptID: cmp.Or(r.prompt, def.PromptID), Model: r.model, Settings: r.settings}
+	matching, err := st.Judges(ctx, store.Filter{Judge: want})
+	if err != nil {
+		return evaluation.Judge{}, err
+	}
+	switch {
+	case len(matching) == 1:
+		return matching[0].Judge, nil
+	case slices.ContainsFunc(matching, func(jc store.JudgeCount) bool { return jc.Judge == def }):
+		return def, nil
+	case len(matching) > 1:
+		return evaluation.Judge{}, fmt.Errorf("%d judges have evaluations, and a report covers one: choose with -model or -settings among: %s",
+			len(matching), listJudges(matching))
+	}
+	all, err := st.Judges(ctx, store.Filter{})
+	if err != nil {
+		return evaluation.Judge{}, err
+	}
+	if len(all) == 0 {
+		return evaluation.Judge{}, errors.New("no evaluations yet: run 'support-qa judge', or read an export with -evaluations")
+	}
+	return evaluation.Judge{}, fmt.Errorf("no evaluations for %s; there are evaluations from: %s", describe(want), listJudges(all))
+}
+
+// load opens the store, resolves the judge and returns its evaluations, for
+// commands that read once and are done.
+func (r *readFlags) load(ctx context.Context, log *slog.Logger) (evaluation.Judge, []evaluation.Evaluation, error) {
+	st, err := r.open(ctx)
+	if err != nil {
+		return evaluation.Judge{}, nil, err
+	}
+	defer closeStore(st, log)
+	id, err := r.judge(ctx, st)
+	if err != nil {
+		return evaluation.Judge{}, nil, err
+	}
+	evs, err := st.List(ctx, store.ForJudge(id))
+	if err != nil {
+		return evaluation.Judge{}, nil, err
+	}
+	return id, evs, nil
+}
+
+// describe names the non-empty parts of a judge, in the words of the flags.
+func describe(j evaluation.Judge) string {
+	var parts []string
+	for _, p := range []struct{ name, value string }{
+		{"rubric", j.RubricID}, {"prompt", j.PromptID}, {"model", j.Model}, {"settings", j.Settings},
+	} {
+		if p.value != "" {
+			parts = append(parts, fmt.Sprintf("%s %q", p.name, p.value))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func listJudges(js []store.JudgeCount) string {
+	parts := make([]string, len(js))
+	for i, j := range js {
+		parts[i] = fmt.Sprintf("[%s: %d evaluations]", describe(j.Judge), j.Evaluations)
+	}
+	return strings.Join(parts, " ")
+}
+
+func closeStore(st store.Store, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := st.Close(ctx); err != nil {
+		log.Warn("close store", "err", err)
+	}
 }
 
 func readConversations(path string) ([]conversation.Conversation, error) {
@@ -120,11 +259,11 @@ func readConversations(path string) ([]conversation.Conversation, error) {
 	return cs, nil
 }
 
-func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("judge", flag.ContinueOnError)
-	var sf storeFlags
+func cmdJudge(ctx context.Context, args []string, std stdio, log *slog.Logger) error {
+	fs := newFlagSet("judge", std)
+	var mf mongoFlags
 	var jf judgeFlags
-	sf.register(fs)
+	mf.register(fs)
 	jf.register(fs)
 	data := fs.String("data", "data/conversations.jsonl", "conversations, one JSON object per line")
 	concurrency := fs.Int("concurrency", 4, "simultaneous model calls")
@@ -135,6 +274,10 @@ func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
 		return err
 	}
 
+	j, err := jf.build()
+	if err != nil {
+		return err
+	}
 	convs, err := readConversations(*data)
 	if err != nil {
 		return err
@@ -142,14 +285,10 @@ func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
 	if *limit > 0 && *limit < len(convs) {
 		convs = convs[:*limit]
 	}
-	j, err := jf.build()
-	if err != nil {
-		return err
-	}
 	if jf.provider == "claude" && os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
 		return errors.New("ANTHROPIC_API_KEY is not set: add it to .env (see .env.example), or use -provider stub to run offline")
 	}
-	st, err := sf.open(ctx)
+	st, err := mf.open(ctx)
 	if err != nil {
 		return err
 	}
@@ -172,16 +311,8 @@ func cmdJudge(ctx context.Context, args []string, log *slog.Logger) error {
 	return err
 }
 
-func closeStore(st store.Store, log *slog.Logger) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := st.Close(ctx); err != nil {
-		log.Warn("close store", "err", err)
-	}
-}
-
-func cmdLabel(_ context.Context, args []string, _ *slog.Logger) error {
-	fs := flag.NewFlagSet("label", flag.ContinueOnError)
+func cmdLabel(_ context.Context, args []string, std stdio, _ *slog.Logger) error {
+	fs := newFlagSet("label", std)
 	data := fs.String("data", "data/conversations.jsonl", "conversations to label")
 	labeler := fs.String("labeler", "", "your name, stored with every label (required)")
 	labelsPath := fs.String("labels", "", "labels file (default data/labels/<labeler>.jsonl)")
@@ -222,26 +353,24 @@ func cmdLabel(_ context.Context, args []string, _ *slog.Logger) error {
 	}
 	defer out.Close()
 
-	s := calibration.Session{In: os.Stdin, Out: os.Stdout, Rubric: rubric.Current, Labeler: *labeler}
+	s := calibration.Session{In: std.in, Out: std.out, Rubric: rubric.Current, Labeler: *labeler}
 	n, err := s.Run(convs, done, func(l calibration.Label) error {
 		if err := calibration.WriteLabel(out, l); err != nil {
 			return err
 		}
 		return out.Sync()
 	})
-	fmt.Printf("\n%d labels saved to %s (%d of %d conversations labeled).\n", n, *labelsPath, len(done)+n, len(convs))
+	fmt.Fprintf(std.out, "\n%d labels saved to %s (%d of %d conversations labeled).\n", n, *labelsPath, len(done)+n, len(convs))
 	if errors.Is(err, calibration.ErrQuit) {
 		return nil
 	}
 	return err
 }
 
-func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("calibrate", flag.ContinueOnError)
-	var sf storeFlags
-	var jf judgeFlags
-	sf.register(fs)
-	jf.register(fs)
+func cmdCalibrate(ctx context.Context, args []string, std stdio, log *slog.Logger) error {
+	fs := newFlagSet("calibrate", std)
+	var rf readFlags
+	rf.register(fs)
 	labelsPath := fs.String("labels", "", "reference labels, from 'support-qa label' or the dataset design (required)")
 	source := fs.String("source", "", "how the reference labels were made, shown in the report")
 	data := fs.String("data", "data/conversations.jsonl", "dataset the labels refer to, named in the report")
@@ -273,16 +402,7 @@ func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
 		return fmt.Errorf("labels file has %d labelers; calibrate one labeler at a time", len(labelers))
 	}
 
-	id, err := jf.identity()
-	if err != nil {
-		return err
-	}
-	st, err := sf.open(ctx)
-	if err != nil {
-		return err
-	}
-	defer closeStore(st, log)
-	evs, err := st.List(ctx, store.ForJudge(id))
+	id, evs, err := rf.load(ctx, log)
 	if err != nil {
 		return err
 	}
@@ -292,7 +412,7 @@ func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
 		Labeler: labels[0].Labeler, Source: *source, Dataset: *data, Generated: time.Now(),
 	}, rubric.Current)
 	if *out == "" {
-		_, err = io.WriteString(os.Stdout, md)
+		_, err = io.WriteString(std.out, md)
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(*out), 0o755); err != nil {
@@ -301,42 +421,31 @@ func cmdCalibrate(ctx context.Context, args []string, log *slog.Logger) error {
 	if err := os.WriteFile(*out, []byte(md), 0o644); err != nil {
 		return err
 	}
-	k, _ := res.Overall.Kappa()
-	a, _ := res.Overall.Agreement()
-	log.Info("calibration report written", "path", *out, "compared", res.Compared, "agreement", fmt.Sprintf("%.2f", a), "kappa", fmt.Sprintf("%.2f", k))
+	k, _ := res.MacroKappa()
+	log.Info("calibration report written", "path", *out, "compared", res.Compared,
+		"agreed", fmt.Sprintf("%d/%d", res.Overall.Agreed(), res.Overall.N()), "mean_kappa", fmt.Sprintf("%.2f", k))
 	return nil
 }
 
-func cmdReport(ctx context.Context, args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("report", flag.ContinueOnError)
-	var sf storeFlags
-	var jf judgeFlags
-	sf.register(fs)
-	jf.register(fs)
+func cmdReport(ctx context.Context, args []string, std stdio, log *slog.Logger) error {
+	fs := newFlagSet("report", std)
+	var rf readFlags
+	rf.register(fs)
 	asJSON := fs.Bool("json", false, "print JSON instead of tables")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	id, err := jf.identity()
+	id, evs, err := rf.load(ctx, log)
 	if err != nil {
 		return err
 	}
-	st, err := sf.open(ctx)
-	if err != nil {
-		return err
-	}
-	defer closeStore(st, log)
-	evs, err := st.List(ctx, store.ForJudge(id))
-	if err != nil {
-		return err
-	}
-	rep := insights.Build(evs, rubric.Current, 5)
+	rep := insights.Build(evs, 5)
 	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(std.out)
 		enc.SetIndent("", "  ")
 		return enc.Encode(rep)
 	}
-	printReport(os.Stdout, rep, id)
+	printReport(std.out, rep, rubric.Current, id)
 	return nil
 }
 
@@ -348,7 +457,7 @@ func rate(t insights.Tally) string {
 	return fmt.Sprintf("%.0f%%", r*100)
 }
 
-func printReport(w io.Writer, rep insights.Report, id evaluation.Judge) {
+func printReport(w io.Writer, rep insights.Report, r rubric.Rubric, id evaluation.Judge) {
 	fmt.Fprintf(w, "Rubric %s, prompt %s, judge %s (%s): %d evaluations\n", id.RubricID, id.PromptID, id.Model, id.Settings, rep.Evaluations)
 	var outcomes []string
 	for _, o := range evaluation.Outcomes {
@@ -360,7 +469,7 @@ func printReport(w io.Writer, rep insights.Report, id evaluation.Judge) {
 
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
 	fmt.Fprint(tw, "criterion\tpass rate\tpass\tfail\tn/a\tdiscarded\t\n")
-	for _, c := range rep.Rubric.Criteria {
+	for _, c := range r.Criteria {
 		t := rep.Criteria[c.ID]
 		fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%d\t%d\t\n", c.ID, rate(t), t.Pass, t.Fail, t.NotApplicable, t.Discarded)
 	}
@@ -369,13 +478,13 @@ func printReport(w io.Writer, rep insights.Report, id evaluation.Judge) {
 	fmt.Fprintln(w, "\nWeekly pass rate:")
 	tw = tabwriter.NewWriter(w, 0, 0, 2, ' ', tabwriter.AlignRight)
 	fmt.Fprint(tw, "week\t")
-	for _, c := range rep.Rubric.Criteria {
+	for _, c := range r.Criteria {
 		fmt.Fprintf(tw, "%s\t", c.ID)
 	}
 	fmt.Fprintln(tw)
 	for _, wk := range rep.Weeks {
 		fmt.Fprintf(tw, "%s\t", wk.Start.Format("2006-01-02"))
-		for _, c := range rep.Rubric.Criteria {
+		for _, c := range r.Criteria {
 			fmt.Fprintf(tw, "%s\t", rate(wk.Criteria[c.ID]))
 		}
 		fmt.Fprintln(tw)
@@ -390,28 +499,32 @@ func printReport(w io.Writer, rep insights.Report, id evaluation.Judge) {
 	}
 }
 
-func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	var sf storeFlags
-	var jf judgeFlags
-	sf.register(fs)
-	jf.register(fs)
+func cmdServe(ctx context.Context, args []string, std stdio, log *slog.Logger) error {
+	fs := newFlagSet("serve", std)
+	var rf readFlags
+	rf.register(fs)
 	addr := fs.String("addr", envOr("SUPPORT_QA_ADDR", ":8080"), "listen address (env SUPPORT_QA_ADDR)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	id, err := jf.identity()
-	if err != nil {
-		return err
-	}
-	st, err := sf.open(ctx)
+	st, err := rf.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer closeStore(st, log)
+	id, err := rf.judge(ctx, st)
+	if err != nil {
+		return err
+	}
 
+	// Listen first, so the logged address is the real one (also for ":0")
+	// and a busy port fails before anything is announced.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", *addr)
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
-		Addr:              *addr,
 		Handler:           (&web.Server{Store: st, Rubric: rubric.Current, Judge: id, Logger: log}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -422,8 +535,8 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	}
 	errc := make(chan error, 1)
 	go func() {
-		log.Info("serving dashboard", "addr", *addr, "rubric", id.RubricID, "prompt", id.PromptID, "model", id.Model, "settings", id.Settings)
-		errc <- srv.ListenAndServe()
+		log.Info("serving dashboard", "addr", ln.Addr().String(), "rubric", id.RubricID, "prompt", id.PromptID, "model", id.Model, "settings", id.Settings)
+		errc <- srv.Serve(ln)
 	}()
 	select {
 	case err := <-errc:
@@ -442,37 +555,26 @@ func cmdServe(ctx context.Context, args []string, log *slog.Logger) error {
 	return nil
 }
 
-func cmdExport(ctx context.Context, args []string, log *slog.Logger) error {
-	fs := flag.NewFlagSet("export", flag.ContinueOnError)
-	var sf storeFlags
-	var jf judgeFlags
-	sf.register(fs)
-	jf.register(fs)
+func cmdExport(ctx context.Context, args []string, std stdio, log *slog.Logger) error {
+	fs := newFlagSet("export", std)
+	var rf readFlags
+	rf.register(fs)
 	out := fs.String("out", "", "output file (default stdout)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	id, err := jf.identity()
-	if err != nil {
-		return err
-	}
-	st, err := sf.open(ctx)
-	if err != nil {
-		return err
-	}
-	defer closeStore(st, log)
-	evs, err := st.List(ctx, store.ForJudge(id))
+	_, evs, err := rf.load(ctx, log)
 	if err != nil {
 		return err
 	}
 	if *out == "" {
-		return writeEvaluations(os.Stdout, evs)
+		return evaluation.WriteJSONL(std.out, evs)
 	}
 	f, err := os.Create(*out)
 	if err != nil {
 		return err
 	}
-	if err := writeEvaluations(f, evs); err != nil {
+	if err := evaluation.WriteJSONL(f, evs); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -480,15 +582,5 @@ func cmdExport(ctx context.Context, args []string, log *slog.Logger) error {
 		return fmt.Errorf("close %s: %w", *out, err)
 	}
 	log.Info("exported evaluations", "count", len(evs), "path", *out)
-	return nil
-}
-
-func writeEvaluations(w io.Writer, evs []evaluation.Evaluation) error {
-	enc := json.NewEncoder(w)
-	for _, ev := range evs {
-		if err := enc.Encode(ev); err != nil {
-			return err
-		}
-	}
 	return nil
 }

@@ -42,7 +42,7 @@ func TestBuild(t *testing.T) {
 			Findings: []evaluation.Finding{f("tone", rubric.Pass, true), f("empathy", rubric.Pass, false), f("refund_policy", rubric.NotApplicable, true)}},
 		{ConversationID: "c", Channel: "chat", Topic: "missing_items", ConversationAt: mon, Outcome: evaluation.OutcomeInvalidResponse},
 	}
-	rep := Build(evs, rubric.V1, 10)
+	rep := Build(evs, 10)
 
 	tests := []struct {
 		name string

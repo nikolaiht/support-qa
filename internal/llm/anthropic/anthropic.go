@@ -30,10 +30,11 @@ type Config struct {
 	// Effort is "low", "medium", "high", "xhigh" or "max". Empty uses the
 	// model default.
 	Effort string
-	// MaxRetries for transient errors (429, 5xx, connection errors), handled
-	// by the SDK with backoff.
+	// MaxRetries is how many times the SDK retries a transient failure (408,
+	// 409, 429, 5xx, a connection error or an attempt that timed out), with
+	// backoff. Zero means a single attempt.
 	MaxRetries int
-	// RequestTimeout bounds each HTTP attempt.
+	// RequestTimeout bounds each HTTP attempt. Zero keeps the SDK default.
 	RequestTimeout time.Duration
 	// Extra client options, e.g. option.WithAPIKey or option.WithBaseURL.
 	Options []option.RequestOption

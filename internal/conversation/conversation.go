@@ -30,20 +30,20 @@ const (
 
 // Turn is one message (chat) or one diarized utterance (phone).
 type Turn struct {
-	Speaker Speaker `json:"speaker" bson:"speaker"`
-	Text    string  `json:"text" bson:"text"`
+	Speaker Speaker `json:"speaker"`
+	Text    string  `json:"text"`
 }
 
 // Conversation is a single support contact.
 type Conversation struct {
-	ID        string    `json:"id" bson:"_id"`
-	Channel   Channel   `json:"channel" bson:"channel"`
-	Topic     string    `json:"topic" bson:"topic"`
-	StartedAt time.Time `json:"started_at" bson:"started_at"`
-	Turns     []Turn    `json:"turns" bson:"turns"`
+	ID        string    `json:"id"`
+	Channel   Channel   `json:"channel"`
+	Topic     string    `json:"topic"`
+	StartedAt time.Time `json:"started_at"`
+	Turns     []Turn    `json:"turns"`
 	// DesignNote documents what a synthetic conversation was built to test.
 	// It is never shown to the judge or to a human labeler.
-	DesignNote string `json:"design_note,omitempty" bson:"design_note,omitempty"`
+	DesignNote string `json:"design_note,omitempty"`
 }
 
 // Validate reports the first structural problem with c.

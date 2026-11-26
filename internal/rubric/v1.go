@@ -12,7 +12,7 @@ const RefundPolicyV1 = `Refund and credit policy v1:
 - Claims must be raised within 48 hours of delivery.
 - Agents must not promise compensation beyond this policy.`
 
-// V1 is the first production rubric.
+// V1 is the first rubric.
 var V1 = Rubric{
 	Version: "v1",
 	Policy:  RefundPolicyV1,
