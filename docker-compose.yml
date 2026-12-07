@@ -7,11 +7,16 @@ services:
       - "127.0.0.1:27017:27017"
     volumes:
       - mongo-data:/data/db
+    # mongosh is a Node.js program, so each check costs a burst of CPU and
+    # memory. Check often while the database starts, so 'make up' returns
+    # quickly, then every 30 seconds.
     healthcheck:
       test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      start_period: 30s
+      start_interval: 2s
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   # The dashboard with the published results, which are built into the
   # binary. Needs no database and no API key. For a dashboard on your own
